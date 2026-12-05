@@ -1,0 +1,26 @@
+// Pironman 5 Pro Max: its fans hang off the Raspberry Pi 5 fan path, which
+// this overlay enables (the pwm-fan node and the RP1 PWM it uses). The
+// kernel thermal governor then drives them like the official fan.
+//
+// Build: dtc -@ -I dts -O dtb -o casebmc-promax-fan.dtbo casebmc-promax-fan.dts
+// Use:   dtoverlay=casebmc-promax-fan   (casebmc bootcfg apply does both)
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2712";
+
+	fragment@0 {
+		target = <&rp1_pwm1>;
+		__overlay__ {
+			status = "okay";
+		};
+	};
+
+	fragment@1 {
+		target = <&fan>;
+		__overlay__ {
+			status = "okay";
+		};
+	};
+};

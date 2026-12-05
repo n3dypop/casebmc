@@ -1,0 +1,50 @@
+[Unit]
+Description=casebmc case management daemon (fans, OLED, LEDs, power button, UPS)
+Documentation=https://github.com/n3dypop/casebmc
+After=systemd-udevd.service systemd-modules-load.service
+Conflicts=pironman5.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/sbin/casebmcd
+ExecReload=/bin/kill -HUP $MAINPID
+User=casebmc
+Group=casebmc
+UMask=0027
+RuntimeDirectory=casebmc
+RuntimeDirectoryMode=0750
+StateDirectory=casebmc
+StateDirectoryMode=0750
+Restart=on-failure
+RestartSec=2
+# casebmcd pings the watchdog only while its fan loop runs.
+WatchdogSec=30
+TimeoutStopSec=15
+
+# Secrets can also be passed as credentials instead of files:
+#LoadCredential=smtp-password:/etc/casebmc/smtp-password
+#LoadCredential=api-token:/etc/casebmc/api-token
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

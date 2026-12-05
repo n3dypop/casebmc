@@ -1,0 +1,14 @@
+# Device access for the unprivileged casebmcd. Raspberry Pi OS already has
+# most of these; Debian and Ubuntu may not.
+SUBSYSTEM=="i2c-dev", GROUP="i2c", MODE="0660"
+SUBSYSTEM=="spidev", GROUP="spi", MODE="0660"
+SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="gpio", MODE="0660"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="pwr_button", GROUP="input", MODE="0660"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="gpio_ir_recv", GROUP="input", MODE="0660"
+
+# Raspberry Pi 5 fan: only needed for `fan.pwm_control = "casebmc"`.
+SUBSYSTEM=="thermal", KERNEL=="thermal_zone*", RUN+="/bin/chgrp casebmc /sys%p/policy", RUN+="/bin/chmod g+w /sys%p/policy"
+SUBSYSTEM=="thermal", KERNEL=="cooling_device*", ATTR{type}=="pwm-fan", RUN+="/bin/chgrp casebmc /sys%p/cur_state", RUN+="/bin/chmod g+w /sys%p/cur_state"
+
+# PiPower 5 / UPS driver (when installed): settings casebmcd writes.
+SUBSYSTEM=="pipower5", RUN+="/bin/sh -c 'cd /sys%p && for a in shutdown_percentage buzzer_volume buzz_on buzzer_play vbus_enable power_button_state; do [ -e $$a ] && chgrp casebmc $$a && chmod g+w $$a; done; true'"

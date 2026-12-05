@@ -1,0 +1,27 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    systemd-sysusers casebmc.conf >/dev/null 2>&1 || true
+    systemd-tmpfiles --create casebmc.conf >/dev/null 2>&1 || true
+    # Loaded at every boot from modules-load.d; load it now for this start.
+    modprobe i2c-dev >/dev/null 2>&1 || true
+    if command -v udevadm >/dev/null 2>&1; then
+        udevadm control --reload-rules || true
+        udevadm trigger --subsystem-match=thermal --subsystem-match=i2c-dev \
+            --subsystem-match=spidev --subsystem-match=gpio --subsystem-match=pipower5 || true
+    fi
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if systemctl is-active --quiet pironman5.service 2>/dev/null; then
+        echo "casebmc: pironman5 is running, so casebmcd was not started." >&2
+        echo "  sudo systemctl disable --now pironman5" >&2
+        echo "  sudo casebmc pironman5 purge          # report what it left behind" >&2
+        echo "  sudo systemctl enable --now casebmcd" >&2
+    else
+        systemctl enable casebmcd.service >/dev/null 2>&1 || true
+        systemctl restart casebmcd.service || true
+    fi
+    echo "casebmc: check the boot configuration with \`casebmc bootcfg check\` and \`casebmc doctor\`."
+fi
+
+exit 0

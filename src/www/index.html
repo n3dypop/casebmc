@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>casebmc</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;font:16px system-ui,sans-serif;background:#111;color:#eee}
+header{padding:12px 16px;background:#222;display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap}
+main{padding:12px;display:grid;gap:12px}
+#cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+section,details{background:#1c1c1c;border-radius:8px;padding:12px}
+h2,summary{margin:0 0 8px;font-size:14px;color:#9ab;text-transform:uppercase;letter-spacing:.05em}
+summary{cursor:pointer;margin:0}
+.v{font-size:28px;font-weight:600}.s{color:#aaa;font-size:13px;white-space:pre-line}.warn{color:#f66}
+.bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px}
+button,select,input{font:inherit;font-size:14px;background:#2a2a2a;color:#eee;border:1px solid #444;border-radius:6px;padding:4px 8px}
+button.on{background:#345;border-color:#579}
+button.danger{border-color:#a44}
+label{font-size:14px;color:#ccc}
+#charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px}
+.chart h3{margin:0 0 4px;font-size:13px;font-weight:500;color:#ccc;display:flex;justify-content:space-between}
+.chart svg{width:100%;height:120px;background:#151515;border-radius:4px}
+table{border-collapse:collapse;width:100%;font-size:14px}
+td{padding:4px 6px;border-bottom:1px solid #2a2a2a;vertical-align:middle}
+td:first-child{color:#aaa;white-space:nowrap}
+#msg{min-height:1.2em;font-size:14px}
+#events{max-height:240px;overflow:auto;font:12px ui-monospace,monospace;white-space:pre}
+</style></head>
+<body><header><b id="host">casebmc</b><span id="model" class="s"></span></header>
+<main>
+<div id="cards"><section><h2>Status</h2><div class="s">loading…</div></section></div>
+<section><h2>History</h2>
+<div class="bar" id="ranges"></div>
+<div class="bar" id="series"></div>
+<div id="charts"></div>
+<div class="bar"><button id="csv">Download CSV</button><span class="s" id="hinfo"></span></div>
+</section>
+<details id="control"><summary>Control</summary>
+<p class="s">Changes need the API token (<code>/etc/casebmc/api-token</code>) and <code>http.allow_control = true</code>. The token stays in this browser tab only.</p>
+<div class="bar"><input id="token" type="password" placeholder="API token" autocomplete="off" size="28"><button id="login">Use token</button><button id="logout">Forget</button></div>
+<div id="panel" hidden>
+<table id="settings"></table>
+<h2 style="margin-top:12px">Actions</h2>
+<div class="bar" id="actions"></div>
+<h2 style="margin-top:12px">Recent events</h2>
+<div id="events"></div>
+</div>
+<div id="msg"></div>
+</details>
+</main>
+<script src="/status.js"></script></body></html>

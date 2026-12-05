@@ -1,0 +1,132 @@
+#!/bin/sh
+# casebmc-update: install or update casebmc from its GitHub releases.
+#
+# Each release carries casebmc_<version>_<arch>.deb and SHA256SUMS. This
+# script reads SHA256SUMS, downloads the package for this machine, checks the
+# sum and the package's own fields, and installs it with apt, keeping
+# /etc/casebmc/casebmc.toml as it is.
+set -eu
+
+REPO=${CASEBMC_REPO:-n3dypop/casebmc}
+BASE=${CASEBMC_RELEASES:-https://github.com/$REPO/releases}
+
+usage() {
+    cat <<EOF
+Usage: casebmc-update [--check] [--version VERSION] [--yes]
+
+Installs the newest casebmc release from $BASE
+when it is newer than the installed one.
+
+  --check            only report; exit 0 when up to date, 10 when an update is available
+  --version VERSION  install that release (tag vVERSION), also to go back to an older one
+  -y, --yes          install without asking
+  -h, --help         this text
+
+Environment: CASEBMC_REPO (owner/name), CASEBMC_RELEASES (base URL).
+EOF
+}
+
+die() {
+    echo "casebmc-update: $*" >&2
+    exit 1
+}
+
+CHECK=0
+YES=0
+WANT=
+while [ $# -gt 0 ]; do
+    case $1 in
+        --check) CHECK=1 ;;
+        -y | --yes) YES=1 ;;
+        --version)
+            [ $# -ge 2 ] || die "--version needs a value"
+            WANT=${2#v}
+            shift
+            ;;
+        --version=*) WANT=${1#--version=}; WANT=${WANT#v} ;;
+        -h | --help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+case $WANT in
+    *[!A-Za-z0-9.+~-]*) die "bad version: $WANT" ;;
+esac
+
+if command -v curl >/dev/null 2>&1; then
+    fetch() { curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$2" "$1"; }
+elif command -v wget >/dev/null 2>&1; then
+    fetch() { wget -q --https-only -O "$2" "$1"; }
+else
+    die "needs curl or wget"
+fi
+case $BASE in
+    https://*) ;;
+    file://*) fetch() { cp "${1#file://}" "$2"; } ;; # tests
+    *) die "CASEBMC_RELEASES must be an https:// URL" ;;
+esac
+
+if [ "$CHECK" = 0 ] && [ "$(id -u)" != 0 ]; then
+    die "run it as root (sudo casebmc-update), or use --check"
+fi
+
+ARCH=$(dpkg --print-architecture)
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT INT TERM
+# apt reads local packages as the _apt user.
+chmod 755 "$TMP"
+
+if [ -n "$WANT" ]; then
+    URL=$BASE/download/v$WANT
+else
+    URL=$BASE/latest/download
+fi
+fetch "$URL/SHA256SUMS" "$TMP/SHA256SUMS" || die "cannot download $URL/SHA256SUMS"
+
+# "<sha256>  casebmc_<version>_<arch>.deb" (sha256sum may put * before the name)
+LINE=$(sed 's/ \*/  /' "$TMP/SHA256SUMS" | grep -E "^[0-9a-f]{64}  casebmc_[^ /]+_${ARCH}\.deb\$" | head -n 1 || true)
+[ -n "$LINE" ] || die "no package for $ARCH in $URL"
+SUM=${LINE%% *}
+FILE=${LINE##* }
+VER=${FILE#casebmc_}
+VER=${VER%_"$ARCH".deb}
+case $VER in
+    "" | *[!A-Za-z0-9.+~-]*) die "bad package name: $FILE" ;;
+esac
+
+HAVE=$(dpkg-query -W -f '${Version}' casebmc 2>/dev/null || true)
+echo "installed: ${HAVE:-none}"
+echo "release:   $VER"
+if [ -z "$WANT" ] && [ -n "$HAVE" ] && dpkg --compare-versions "$HAVE" ge "$VER"; then
+    echo "casebmc is up to date"
+    exit 0
+fi
+if [ "$CHECK" = 1 ]; then
+    echo "update available"
+    exit 10
+fi
+
+if [ "$YES" = 0 ]; then
+    [ -t 0 ] || die "not asking without a terminal; add --yes"
+    printf 'Install casebmc %s? [y/N] ' "$VER"
+    read -r answer
+    case $answer in
+        y | Y | yes) ;;
+        *) echo "nothing changed"; exit 0 ;;
+    esac
+fi
+
+fetch "$URL/$FILE" "$TMP/$FILE" || die "cannot download $URL/$FILE"
+(cd "$TMP" && echo "$SUM  $FILE" | sha256sum -c --quiet -) || die "$FILE does not match SHA256SUMS"
+[ "$(dpkg-deb -f "$TMP/$FILE" Package)" = casebmc ] || die "$FILE is not the casebmc package"
+[ "$(dpkg-deb -f "$TMP/$FILE" Architecture)" = "$ARCH" ] || die "$FILE is not for $ARCH"
+[ "$(dpkg-deb -f "$TMP/$FILE" Version)" = "$VER" ] || die "$FILE has another version inside"
+chmod 644 "$TMP/$FILE"
+
+DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades \
+    -o Dpkg::Options::=--force-confold "$TMP/$FILE"
+echo "installed: $(dpkg-query -W -f '${Version}' casebmc)"
+if systemctl is-enabled --quiet casebmcd 2>/dev/null; then
+    systemctl is-active casebmcd >/dev/null && echo "casebmcd is running" || echo "casebmcd is not running: journalctl -u casebmcd" >&2
+fi

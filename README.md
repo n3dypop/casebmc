@@ -1,0 +1,301 @@
+# casebmc
+
+casebmc manages the hardware of Raspberry Pi 5 cases the way a BMC manages a
+server: case fans with a fail-safe, the front panel OLED, RGB LEDs, the power
+button, PiPower 5 / UPS boards, notifications and metrics. It is one small
+native daemon (`casebmcd`) and a command-line tool (`casebmc`).
+
+It supports the hardware of the SunFounder Pironman 5 family and can replace
+the vendor `pironman5` software. casebmc is an independent project, written
+from scratch; it is not affiliated with SunFounder.
+
+## Why
+
+- **Fans fail safe.** The fan loop runs on its own thread. If casebmcd stops,
+  crashes or loses the temperature, the case fans are switched on. systemd's
+  watchdog follows the fan loop.
+- **The kernel keeps the Pi 5 fan.** By default the kernel's thermal governor
+  and trip points drive it. `fan.pwm_min_level` and `fan.pwm_control =
+  "casebmc"` can only add cooling on top: casebmc never turns the fan lower
+  than the kernel would.
+- **Unprivileged.** casebmcd runs as the `casebmc` user. It needs no sudoers
+  entry; powering off goes through logind and polkit, and respects
+  inhibitors (backups, upgrades) except when the battery is about to run out.
+- **Quiet on the SD card.** Nothing is written to disk by default: logs go to
+  journald, history stays in memory, long-term data goes to Prometheus
+  (`/metrics`) or an external InfluxDB.
+- **Closed by default.** The HTTP API is off; when on, it listens on
+  localhost and needs a token. MQTT and NUT are opt-in.
+- **Changes apply at once.** `casebmc config set` validates and applies a
+  setting without a restart, and keeps it in `/var/lib/casebmc/state.toml`.
+- **UPS events you can trust.** Input loss is debounced, low battery is
+  reported once per outage, the shutdown threshold is written to the board
+  at every start, and a power-failure test always reconnects the input.
+
+## Supported hardware
+
+| Model id   | Case                 | Hardware casebmc drives |
+|------------|----------------------|-------------------------|
+| `base`     | Pironman 5           | OLED, 4 WS2812 LEDs, Pi 5 fan, GPIO case fans, power key, IR receiver |
+| `max`      | Pironman 5 Max       | as base, plus the fan LED |
+| `mini`     | Pironman 5 Mini      | WS2812 LEDs, Pi 5 fan, GPIO case fans, fan LED |
+| `nas`      | Pironman 5 NAS       | OLED, Pi 5 fan, case button via its MCU |
+| `ups`      | Pironman 5 UPS       | OLED (with battery pages), I2C RGB controller, Pi 5 fan, UPS board |
+| `pipower5` | PiPower 5            | UPS board |
+| `pro_max`  | Pironman 5 Pro Max   | OLED, 18 WS2812 LEDs, fans on the Pi 5 fan path, power key, IR receiver |
+
+The model is detected from the I2C bus. Base, Max and Pro Max look alike
+there, so set `model` for a Max or Pro Max. `casebmc model` shows what was
+detected.
+
+On the Pironman 5 (base) the case fans light up in changing colours by
+themselves whenever they run; nothing controls those lights except switching
+the fans off (`fan.gpio_mode`). `rgb.*` sets the four LEDs on the board.
+
+casebmc is used day to day on a Pironman 5 (base). Not every function has
+been tried on every case yet. Report problems with the output of
+`casebmc doctor`.
+
+## Install
+
+casebmc targets Raspberry Pi OS (Bookworm or later), Debian and Ubuntu on a
+Raspberry Pi 5.
+
+Each [release](https://github.com/n3dypop/casebmc/releases) carries the
+arm64 package, `casebmc-update` and `SHA256SUMS`. Download the script, read
+it, and let it install the newest release (it checks the SHA-256 sum and the
+package fields before `apt install`):
+
+```sh
+curl -fsSLO https://github.com/n3dypop/casebmc/releases/latest/download/casebmc-update
+less casebmc-update
+sudo sh casebmc-update
+```
+
+The package installs the script as `/usr/bin/casebmc-update` for later
+updates; `/etc/casebmc/casebmc.toml` is kept as it is:
+
+```sh
+casebmc-update --check           # exit 10 when a newer release exists
+sudo casebmc-update              # install it
+sudo casebmc-update --version 0.1.0   # a given release, also an older one
+```
+
+Each package also has a build provenance attestation:
+`gh attestation verify casebmc_*_arm64.deb --repo n3dypop/casebmc`.
+
+Or build the package yourself (on the Pi, or any arm64 Linux):
+
+```sh
+cargo install cargo-deb
+cargo deb
+sudo apt install ./target/debian/casebmc_*_arm64.deb
+```
+
+Then:
+
+```sh
+casebmc bootcfg check          # lines the model needs in config.txt
+sudo casebmc bootcfg apply     # add them (backup kept), then reboot
+casebmc doctor                 # devices, permissions, leftovers
+casebmc status
+```
+
+Add yourself to the `casebmc` group to use `casebmc` without sudo.
+
+### Power key
+
+casebmcd reads the Pi 5 power key without taking it from logind. To let a
+short press change the OLED page instead of powering off, install the
+example drop-in:
+
+```sh
+sudo install -Dm644 /usr/share/casebmc/examples/50-casebmc-powerkey.conf /etc/systemd/logind.conf.d/
+```
+
+With it, a long hold still powers off through logind even when casebmcd is
+not running. `button.grab = true` takes the key away from logind instead.
+
+## Configuration
+
+`/etc/casebmc/casebmc.toml` lists every setting with its default, commented
+out. Layers, lowest first: built-in defaults, the model's defaults, the file,
+runtime changes.
+
+```sh
+casebmc config get fan
+casebmc config set fan.gpio_mode quiet
+casebmc config set oled.pages '["mix", "disk", "clock"]'
+casebmc config unset fan.gpio_mode
+casebmc config set fan.pwm_min_level 1   # keep the Pi 5 fan at least on low
+casebmc config check          # validate the file without the daemon
+sudo systemctl reload casebmcd
+```
+
+Secrets (SMTP and MQTT passwords, the API token, the InfluxDB token) live in
+their own files, mode 0640, owner root, group casebmc, or come from systemd
+credentials (`LoadCredential=`).
+
+### Events and actions
+
+Button gestures, the vibration sensor, UPS conditions and alerts are events;
+`[events]` maps them to actions:
+
+```toml
+[events]
+"button.click" = "oled_wake_next"
+"button.double_click" = "oled_prev"
+"button.long_press" = "oled_show_shutdown"
+"button.long_press_released" = "shutdown"
+"ups.critical_battery" = "shutdown_critical"
+```
+
+Actions: `none`, `oled_wake`, `oled_wake_next`, `oled_next`, `oled_prev`,
+`oled_show_shutdown`, `oled_off`, `oled_toggle`, `rgb_toggle`, `shutdown`,
+`shutdown_critical`, `reboot`. `casebmc action <name>` runs one by hand.
+
+### Custom OLED pages
+
+Pages of your own go in `[oled.custom.NAME]` as a list of items drawn in
+order on the 128x64 frame (x right, y down, from the top left). List the
+name in `oled.pages` to show it.
+
+```toml
+[oled]
+pages = ["home", "mix", "clock"]
+
+[oled.custom.home]
+items = [
+  { kind = "text", x = 64, y = 0, text = "{hostname}", font = "medium", align = "center" },
+  { kind = "icon", x = 0, y = 18, name = "cpu" },
+  { kind = "bar", x = 14, y = 18, w = 80, h = 10, value = "system.cpu_percent" },
+  { kind = "text", x = 127, y = 19, text = "{temp:temp}", align = "right" },
+  { kind = "text", x = 0, y = 34, text = "{ip}  {system.net.eth0.rx_bps:bps}" },
+  { kind = "text", x = 0, y = 54, text = "{user.note}{ups.on_battery:? ON BATTERY}", font = "tiny" },
+]
+```
+
+| Item | Fields |
+|---|---|
+| `text` | `x`, `y`, `text`; `font` tiny (4x6), small (6x10, default), medium (7x13 bold), large (10x20); `align` left, center, right |
+| `bar` | `x`, `y`, `w`, `h`, `value` (a variable), `min` (0), `max` (100) |
+| `icon` | `x`, `y`, `name`: lan, wifi, cpu, ram, temp, fan, disk, sd, usb, plug, bolt |
+| `line` | `x1`, `y1`, `x2`, `y2` |
+| `rect` | `x`, `y`, `w`, `h`, `fill` (false) |
+| `image` | `x`, `y`, `file`: a PBM (P1 or P4, at most 128x64) in /etc/casebmc/oled/; black pixels light up |
+
+Text is a template: `{name}` or `{name:format}`, `{{` and `}}` for braces; an
+unknown name shows `--`. Formats: `.N` (N decimals), `int`, `pct`, `temp`
+(°C in, the configured unit out), `bytes`, `bps`, `dur` (seconds), `upper`,
+`?TEXT` (TEXT when the value is set and not 0/false), `!TEXT` (the reverse).
+
+`casebmc oled vars [filter]` lists the variables with their values: every
+reading under `system.`, `fan.` and `ups.` (lists by index and by name, such
+as `system.disks.nvme0n1.percent`), plus `hostname`, `time`, `time_s`,
+`date`, `weekday`, `ip`, `temp`, `temp_unit`, `blink`. Scripts can add
+`user.NAME` values with `casebmc oled var set NAME VALUE` (kept in memory
+until the daemon restarts). `casebmc oled preview NAME` draws any page as
+text without changing the display; `casebmc config check` reports mistakes.
+
+## Command line
+
+| Command | Does |
+|---|---|
+| `casebmc status` | readings, fan, UPS, display |
+| `casebmc events` / `casebmc history --csv` | recent events / in-memory history |
+| `casebmc log [-f] [-l warn] [-g fan]` | casebmcd's log from the journal |
+| `casebmc oled show` / `oled preview PAGE` | the current display / any page as text |
+| `casebmc oled vars` / `oled var set NAME VALUE` | variables for custom pages / set a `user.` one |
+| `casebmc ups status` / `ups buzz low_battery` / `ups test 60` | UPS readings, buzzer, power-failure test |
+| `casebmc notify test` | test message through every enabled channel |
+| `casebmc doctor` | checks with suggested fixes |
+| `casebmc bootcfg check\|apply\|remove` | config.txt lines for the model |
+| `casebmc kiosk enable` | full-screen status page on an attached display |
+| `casebmc pironman5 migrate` / `purge` | move from pironman5 |
+
+Add `--json` for machine-readable output.
+
+## Interfaces
+
+- **Prometheus**: `GET /metrics` (`casebmc_*` metrics) when `http.enable`.
+- **HTTP API**: `GET /api/v1/status|events|history|config`,
+  `POST /api/v1/request` with the same JSON requests as the socket. Needs
+  `Authorization: Bearer <token>`; changes also need `http.allow_control`.
+- **Status page**: `GET /`: readings, history charts with CSV download and,
+  with the token and `http.allow_control`, settings and actions (reboot,
+  shutdown, LEDs, display). Also used by `casebmc kiosk`.
+- **MQTT**: state JSON and Home Assistant discovery (publish only).
+- **NUT**: a read-only subset of the upsd protocol, so `upsmon` on this or
+  other machines can shut down with the UPS (`[nut]`).
+- **Notifications**: e-mail (TLS verified, timeouts, rate limited) and
+  webhooks, with the temperature, fan and battery readings.
+
+## Moving from pironman5
+
+1. Import the settings (prints TOML; `--write` saves it, keeping the replaced
+   file as `.bak`; the commented reference stays in
+   `/usr/share/casebmc/examples/casebmc.toml`):
+
+   ```sh
+   sudo casebmc pironman5 migrate --write /etc/casebmc/casebmc.toml --force
+   ```
+
+2. Stop pironman5 and see what it left behind (changes nothing):
+
+   ```sh
+   sudo systemctl disable --now pironman5
+   sudo casebmc pironman5 purge
+   ```
+
+3. Remove it. Every configuration file that is edited is copied to
+   `/var/backups/pironman5-purge-<time>/` first:
+
+   ```sh
+   sudo casebmc pironman5 purge --apply
+   ```
+
+   Kept unless asked for: the PiPower 5 driver (`--pipower5`), InfluxDB
+   (`--influxdb drop-db|purge`), pi-hdmi-edid (`--hdmi-edid`), the i2c-dev
+   line (`--i2c-dev`, only duplicates are removed otherwise), the Debian
+   trixie apt source the installer added (`--trixie-source`), lgpio built
+   from source (`--lgpio-source`), the autologin change (`--autologin`), the
+   apt packages the installer added (`--apt-packages`; only those nothing else
+   needs). `--all` selects all of them except `--i2c-dev`, because casebmc uses
+   `/dev/i2c-1` too.
+
+4. Add casebmc's boot lines, reboot, and run `casebmc doctor`:
+
+   ```sh
+   sudo casebmc bootcfg apply && sudo reboot
+   ```
+
+| pironman5 | casebmc |
+|---|---|
+| `pironman5 -c` | `casebmc config get` |
+| `pironman5 -gm 3` | `casebmc config set fan.gpio_mode balanced` |
+| `pironman5 -rs rainbow` | `casebmc config set rgb.style rainbow` |
+| `pironman5 -op mix,disk` | `casebmc config set oled.pages '["mix","disk"]'` |
+| `pironman5 variant` | `casebmc model` |
+| `pironman5 doctor` | `casebmc doctor` |
+| `pironman5 launch-browser -a on` | `casebmc kiosk enable` |
+| `pironman5 uninstall` | `casebmc pironman5 purge --apply` |
+| dashboard history | Prometheus / InfluxDB push / `casebmc history` |
+
+## Development
+
+```sh
+cargo test
+cargo run --bin casebmcd -- --simulate --config ./dev.toml --state ./state.toml --socket /tmp/casebmc.sock
+cargo run --bin casebmc -- --socket /tmp/casebmc.sock status
+```
+
+`--simulate` needs no hardware: temperature and UPS are simulated and
+nothing is powered off.
+
+Releases: set `version` in Cargo.toml and push the tag `vX.Y.Z`. The release
+workflow tests and builds the package on Debian 12 arm64 (so it installs on
+Bookworm and later) and publishes it with `SHA256SUMS` and `casebmc-update`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

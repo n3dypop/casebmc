@@ -1,0 +1,121 @@
+# casebmc configuration. Every setting is optional: the defaults of the
+# detected model apply. Runtime changes (`casebmc config set`) are kept in
+# /var/lib/casebmc/state.toml and override this file.
+# After editing: sudo systemctl reload casebmcd   (check: casebmc config check)
+
+# Case model: auto, base, max, mini, nas, ups, pipower5, pro_max.
+# base, max and pro_max look the same on the bus: set it for a Max or Pro Max.
+#model = "auto"
+#log_level = "info"
+#temperature_unit = "C"
+#data_interval = 1.0
+
+#[fan]
+# Pi 5 fan: "kernel" (the kernel's thermal governor, default) or "casebmc"
+# (the curve below as well). casebmc only adds to the kernel: on kernels
+# without the user_space governor (Raspberry Pi OS) it never turns the fan
+# lower than the kernel would.
+#pwm_control = "kernel"
+# The Pi 5 fan never runs below this level: 0 off, 1 low, 2 medium, 3 high, 4 full.
+#pwm_min_level = 0
+# Case fans on GPIO: on while the fan level is at least this
+# (always_on, performance, cool, balanced, quiet).
+#gpio_mode = "always_on"
+#led = "follow"
+#temperature_source = "cpu"   # cpu, nvme or max
+# Thresholds (°C) for levels 1-4, rising and falling. Unset: the kernel's
+# trip points (Pi 5: 50, 60, 67.5, 75 with 5 °C hysteresis).
+#up   = [50.0, 60.0, 67.5, 75.0]
+#down = [45.0, 55.0, 62.5, 70.0]
+# Warn when the fan should spin but reports 0 RPM for this long (0 = off).
+#stall_seconds = 15
+
+#[oled]
+#enable = true
+#rotation = 0                # 0 or 180
+#pages = ["mix", "performance", "ips", "disk", "clock"]
+#sleep_timeout = 10          # seconds, 0 = never
+#page_interval = 0           # change page automatically, 0 = never
+# Move the picture by a pixel every this many seconds, against burn-in
+# (mostly for sleep_timeout = 0). 0 = never.
+#pixel_shift = 300
+# Pages of your own (see the README): list the name in `pages` to show one.
+#[oled.custom.home]
+#items = [
+#  { kind = "text", x = 64, y = 0, text = "{hostname}", font = "medium", align = "center" },
+#  { kind = "bar", x = 0, y = 20, w = 128, h = 10, value = "system.cpu_percent" },
+#  { kind = "text", x = 0, y = 36, text = "CPU {system.cpu_percent:int}%  {temp:temp}" },
+#]
+
+#[rgb]
+#enable = true
+#style = "breathing"         # solid, breathing, flow, flow_reverse, rainbow, rainbow_reverse, hue_cycle
+#color = "#0a1aff"
+#brightness = 100
+#speed = 50
+# Show temperature as color and blink red on alerts instead of the style.
+#status_mode = false
+# Animation frames: "eco" (15 a second, less CPU) or "high" (33, smoother).
+#quality = "eco"
+# Treat `color` as an sRGB value, as on a screen: the LEDs are linear, so
+# without this pale colors come out nearly white.
+#gamma = true
+
+#[button]
+# Grab the Pi 5 power key so that logind never sees it. The default leaves
+# it shared; see /usr/share/casebmc/examples/50-casebmc-powerkey.conf.
+#grab = false
+
+#[events]
+# What happens on each event (`casebmc action` lists the actions).
+#"button.click" = "oled_wake_next"
+#"button.long_press_released" = "shutdown"
+
+#[ups]
+#shutdown_percentage = 10
+#buzzer_volume = 5
+#buzz_on = ["power_disconnected", "low_battery", "battery_critical_shutdown"]
+
+#[power]
+# Wait for inhibitors (backups, package upgrades) on a normal shutdown.
+#respect_inhibitors = true
+
+#[notify]
+#events = ["power_disconnected", "power_restored", "low_battery", "battery_critical_shutdown", "fan_stalled", "temperature_critical", "undervoltage", "disk_full"]
+#[notify.email]
+#enable = false
+#server = "smtp.example.org"
+#port = 465
+#security = "ssl"            # ssl, starttls, none
+#username = "pi@example.org"
+# Password in a separate file: mode 0640, owner root, group casebmc.
+#password_file = "/etc/casebmc/smtp-password"
+#to = ["admin@example.org"]
+#[notify.webhook]
+#enable = false
+#url = "https://example.org/hook"
+
+#[http]
+# Off by default. Token in /etc/casebmc/api-token (0640 root:casebmc), at least 16 characters.
+#enable = false
+#listen = "127.0.0.1:8371"
+#public_metrics = false
+#allow_control = false
+# The page at / and the readings and history it shows need no token. Its
+# settings and actions use the token and allow_control.
+#status_page = true
+
+#[mqtt]
+#enable = false
+#host = "localhost"
+#username = ""
+#password_file = "/etc/casebmc/mqtt-password"
+
+#[nut]
+# Read-only NUT protocol for upsmon/upsc on this or other machines.
+#enable = false
+#listen = "127.0.0.1:3493"
+
+#[influxdb]
+#enable = false
+#url = "http://influx.example.org:8086/write?db=casebmc"

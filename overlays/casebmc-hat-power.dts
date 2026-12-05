@@ -1,0 +1,20 @@
+// Tells the Raspberry Pi 5 firmware that the HAT can supply 5 A, as the
+// UPS boards and the NAS case do (USB current limit, low-power warnings).
+//
+// Build: dtc -@ -I dts -O dtb -o casebmc-hat-power.dtbo casebmc-hat-power.dts
+// Use:   dtoverlay=casebmc-hat-power   (casebmc bootcfg apply does both)
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2712";
+
+	fragment@0 {
+		target-path = "/chosen";
+		__overlay__ {
+			power {
+				hat_current_supply = <5000>;
+			};
+		};
+	};
+};

@@ -1,0 +1,20 @@
+// casebmcd (user casebmc) may power off and reboot through systemd-logind.
+// Ignoring inhibitors is only used for a critical battery shutdown, or when
+// `power.respect_inhibitors = false`.
+polkit.addRule(function (action, subject) {
+    if (subject.user !== "casebmc") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    var allowed = [
+        "org.freedesktop.login1.power-off",
+        "org.freedesktop.login1.power-off-multiple-sessions",
+        "org.freedesktop.login1.power-off-ignore-inhibit",
+        "org.freedesktop.login1.reboot",
+        "org.freedesktop.login1.reboot-multiple-sessions",
+        "org.freedesktop.login1.reboot-ignore-inhibit"
+    ];
+    if (allowed.indexOf(action.id) >= 0) {
+        return polkit.Result.YES;
+    }
+    return polkit.Result.NOT_HANDLED;
+});

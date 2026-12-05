@@ -1,0 +1,54 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - run: cargo test
+      - name: Update script
+        run: shellcheck packaging/casebmc-update packaging/debian/* packaging/kernel/zz-casebmc
+      - name: Overlays compile
+        run: |
+          sudo apt-get install -y device-tree-compiler
+          for f in overlays/*.dts; do dtc -@ -q -I dts -O dtb -o /dev/null "$f"; done
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88
+      - run: cargo check --all-targets --locked
+
+  # The same build as a release (Debian 12 on arm64), without publishing.
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    container: debian:bookworm
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential dpkg-dev
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+      - run: cargo install cargo-deb --locked && cargo deb --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: casebmc-deb
+          path: target/debian/*.deb

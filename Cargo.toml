@@ -1,0 +1,80 @@
+[package]
+name = "casebmc"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "A small BMC-style management daemon for Raspberry Pi 5 cases: fans, front panel OLED, RGB LEDs, power button, UPS and monitoring."
+repository = "https://github.com/n3dypop/casebmc"
+readme = "README.md"
+keywords = ["raspberry-pi", "bmc", "fan", "oled", "ups"]
+categories = ["embedded", "hardware-support", "command-line-utilities"]
+default-run = "casebmc"
+
+[[bin]]
+name = "casebmc"
+path = "src/bin/casebmc.rs"
+
+[[bin]]
+name = "casebmcd"
+path = "src/bin/casebmcd.rs"
+
+[features]
+default = ["notify"]
+# SMTP and HTTPS (webhook, InfluxDB push). Without it, only plain HTTP webhooks are available.
+notify = ["dep:lettre", "dep:ureq"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+embedded-graphics = "0.8"
+libc = "0.2"
+log = { version = "0.4", features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.3"
+tiny_http = "0.12"
+toml = "0.8"
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "rustls-tls", "hostname"], optional = true }
+ureq = { version = "2", default-features = false, features = ["tls", "json"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"
+
+[package.metadata.deb]
+maintainer = "n3dypop"
+copyright = "casebmc contributors"
+license-file = ["LICENSE", "0"]
+extended-description = """\
+casebmc manages the hardware of Raspberry Pi 5 cases the way a server BMC does: \
+case fans with a fail-safe, the front panel OLED, RGB LEDs, the power button, \
+PiPower 5 / UPS boards, notifications and Prometheus metrics. It runs as an \
+unprivileged service and writes nothing to disk by default."""
+section = "admin"
+priority = "optional"
+depends = "$auto, systemd"
+recommends = "polkitd | policykit-1, device-tree-compiler"
+conf-files = ["/etc/casebmc/casebmc.toml"]
+maintainer-scripts = "packaging/debian/"
+assets = [
+    ["target/release/casebmc", "usr/bin/", "755"],
+    ["target/release/casebmcd", "usr/sbin/", "755"],
+    ["packaging/casebmc-update", "usr/bin/", "755"],
+    ["packaging/casebmc.toml", "etc/casebmc/casebmc.toml", "644"],
+    ["packaging/systemd/casebmcd.service", "lib/systemd/system/", "644"],
+    ["packaging/sysusers.d/casebmc.conf", "usr/lib/sysusers.d/", "644"],
+    ["packaging/tmpfiles.d/casebmc.conf", "usr/lib/tmpfiles.d/", "644"],
+    ["packaging/udev/60-casebmc.rules", "lib/udev/rules.d/", "644"],
+    ["packaging/modules-load.d/casebmc.conf", "usr/lib/modules-load.d/", "644"],
+    ["packaging/polkit/50-casebmc.rules", "usr/share/polkit-1/rules.d/", "644"],
+    ["packaging/logind/50-casebmc-powerkey.conf", "usr/share/casebmc/examples/", "644"],
+    ["packaging/casebmc.toml", "usr/share/casebmc/examples/", "644"],
+    ["packaging/kernel/zz-casebmc", "etc/kernel/postinst.d/", "755"],
+    ["overlays/*.dts", "usr/share/casebmc/overlays/", "644"],
+    ["README.md", "usr/share/doc/casebmc/", "644"],
+]
