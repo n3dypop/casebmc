@@ -11,11 +11,13 @@ pub const BEGIN: &str = "# casebmc begin (managed by `casebmc bootcfg`)";
 pub const END: &str = "# casebmc end";
 
 pub const CONFIG_CANDIDATES: &[&str] = &["/boot/firmware/config.txt", "/boot/config.txt"];
-pub const OVERLAY_DIRS: &[&str] = &["/boot/firmware/overlays", "/boot/overlays"];
-/// Compiled overlays shipped by the package (`.dtbo`, built at package time
-/// or by `casebmc bootcfg apply` with `dtc`).
+/// Overlay sources shipped by the package (`.dts`; a `.dtbo` there is used
+/// as it is).
 pub const OVERLAY_SOURCE: &str = "/usr/share/casebmc/overlays";
-pub const OVERLAY_STORE: &str = "/var/lib/casebmc/overlays";
+/// Overlays compiled by `casebmc bootcfg apply` (as root). Outside the
+/// daemon's own state directory: what lands on the boot partition must not
+/// be writable by the daemon account.
+pub const OVERLAY_STORE: &str = "/var/lib/casebmc-boot/overlays";
 
 pub fn find_config(root: &Path) -> Option<PathBuf> {
     CONFIG_CANDIDATES.iter().map(|c| root.join(c.trim_start_matches('/'))).find(|p| p.is_file())
@@ -156,15 +158,32 @@ pub fn own_overlays(wanted: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// Copies a compiled overlay into every boot overlay directory. Looks in the
-/// store first, then the package directory; compiles a `.dts` with `dtc` if
-/// only the source exists.
-pub fn install_overlay(root: &Path, name: &str, dry_run: bool) -> Result<Vec<String>, String> {
+/// The overlays directory the firmware reads for `config` (with `text`, its
+/// content): next to it, under `os_prefix` if one is set.
+pub fn overlay_dir(config: &Path, text: &str) -> PathBuf {
+    let base = config.parent().unwrap_or(Path::new("/"));
+    let prefix = effective_lines(text).iter().rev().find_map(|l| l.strip_prefix("os_prefix=").map(String::from)).unwrap_or_default();
+    // `os_prefix` is a directory ("current/") or a name prefix; only a
+    // directory changes where `overlays/` is.
+    match prefix.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() && !dir.split('/').any(|c| c == "..") => base.join(dir).join("overlays"),
+        _ => base.join("overlays"),
+    }
+}
+
+/// Copies a compiled overlay into the overlays directory of `config`
+/// (`text` its content). Uses a `.dtbo` from the package or the store, and
+/// otherwise compiles the package's `.dts` into the store with `dtc`.
+pub fn install_overlay(root: &Path, config: &Path, text: &str, name: &str, dry_run: bool) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     let dtbo_name = format!("{}.dtbo", name);
     let store = root.join(OVERLAY_STORE.trim_start_matches('/'));
     let src_dir = root.join(OVERLAY_SOURCE.trim_start_matches('/'));
-    let mut compiled = [store.join(&dtbo_name), src_dir.join(&dtbo_name)].into_iter().find(|p| p.is_file());
+    let dst_dir = overlay_dir(config, text);
+    if !dst_dir.is_dir() {
+        return Err(format!("{} does not exist; is {} the boot configuration?", dst_dir.display(), config.display()));
+    }
+    let mut compiled = [src_dir.join(&dtbo_name), store.join(&dtbo_name)].into_iter().find(|p| p.is_file());
     if compiled.is_none() {
         let dts = src_dir.join(format!("{}.dts", name));
         if !dts.is_file() {
@@ -187,17 +206,11 @@ pub fn install_overlay(root: &Path, name: &str, dry_run: bool) -> Result<Vec<Str
         compiled = Some(out);
     }
     let compiled = compiled.expect("set above");
-    for d in OVERLAY_DIRS {
-        let dir = root.join(d.trim_start_matches('/'));
-        if !dir.is_dir() {
-            continue;
-        }
-        let dst = dir.join(&dtbo_name);
-        notes.push(format!("copy {} -> {}", compiled.display(), dst.display()));
-        if !dry_run {
-            let data = std::fs::read(&compiled).map_err(|e| format!("{}: {}", compiled.display(), e))?;
-            crate::util::atomic_write(&dst, &data, 0o644).map_err(|e| format!("{}: {}", dst.display(), e))?;
-        }
+    let dst = dst_dir.join(&dtbo_name);
+    notes.push(format!("copy {} -> {}", compiled.display(), dst.display()));
+    if !dry_run {
+        let data = std::fs::read(&compiled).map_err(|e| format!("{}: {}", compiled.display(), e))?;
+        crate::util::atomic_write(&dst, &data, 0o644).map_err(|e| format!("{}: {}", dst.display(), e))?;
     }
     Ok(notes)
 }
@@ -219,6 +232,52 @@ mod tests {
     use super::*;
 
     const WANT: &[&str] = &["dtparam=i2c_arm=on", "dtparam=spi=on", "gpio=6=op,dh"];
+
+    #[test]
+    fn overlays_follow_the_config_and_os_prefix() {
+        let c = Path::new("/boot/firmware/config.txt");
+        assert_eq!(
+            overlay_dir(
+                c,
+                "dtparam=spi=on
+"
+            ),
+            Path::new("/boot/firmware/overlays")
+        );
+        assert_eq!(
+            overlay_dir(
+                c,
+                "os_prefix=current/
+"
+            ),
+            Path::new("/boot/firmware/current/overlays")
+        );
+        assert_eq!(
+            overlay_dir(
+                c,
+                "os_prefix=new-
+"
+            ),
+            Path::new("/boot/firmware/overlays")
+        );
+        assert_eq!(
+            overlay_dir(
+                c,
+                "os_prefix=../x/
+"
+            ),
+            Path::new("/boot/firmware/overlays")
+        );
+        assert_eq!(
+            overlay_dir(
+                c,
+                "[pi4]
+os_prefix=old/
+"
+            ),
+            Path::new("/boot/firmware/overlays")
+        );
+    }
 
     #[test]
     fn sections_matter() {

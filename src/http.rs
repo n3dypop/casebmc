@@ -10,12 +10,17 @@
 //!
 //! Every request needs `Authorization: Bearer <token>` except the ones made
 //! public above. A token in a header (not a cookie) also rules out CSRF.
+//! `http.enable` and `http.listen` take effect at the next start; turning
+//! `enable` off and reloading makes the listener answer 503 until then.
 
 use crate::daemon::Shared;
 use crate::ipc::{Request, Response as IpcResponse};
 use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Requests handled at once; more are turned away with 503.
+const MAX_CLIENTS: usize = 16;
 use tiny_http::{Header, Method, Request as HttpRequest, Response, Server};
 
 pub fn run(sh: Arc<Shared>) {
@@ -38,11 +43,19 @@ pub fn run(sh: Arc<Shared>) {
     if token(&sh).is_none() {
         log::warn!("HTTP: no API token ({}); only public endpoints answer", cfg.http.token_file);
     }
+    let slots = crate::util::Slots::new(MAX_CLIENTS);
     while !sh.stopping() {
         match server.recv_timeout(Duration::from_millis(500)) {
             Ok(Some(req)) => {
+                let Some(slot) = slots.take() else {
+                    json(req, 503, &IpcResponse::err("busy"));
+                    continue;
+                };
                 let sh = sh.clone();
-                let _ = std::thread::Builder::new().name("http-client".into()).spawn(move || handle(&sh, req));
+                let _ = std::thread::Builder::new().name("http-client".into()).spawn(move || {
+                    let _slot = slot;
+                    handle(&sh, req);
+                });
             }
             Ok(None) => {}
             Err(e) => {
@@ -121,6 +134,9 @@ pub fn route(method: &Method, url: &str) -> Route {
 
 fn handle(sh: &Shared, mut req: HttpRequest) {
     let cfg = sh.cfg();
+    if !cfg.http.enable {
+        return json(req, 503, &IpcResponse::err("the HTTP API is turned off (http.enable)"));
+    }
     let authed = match token(sh) {
         Some(t) => req.headers().iter().any(|h| {
             h.field.equiv("Authorization")
@@ -167,7 +183,9 @@ fn handle(sh: &Shared, mut req: HttpRequest) {
                     json(req, 403, &IpcResponse::err("control over HTTP is disabled (http.allow_control)"))
                 }
                 Ok(r) => {
-                    log::info!("HTTP request: {}", body.trim());
+                    // The kind only: a body can carry settings that are secret.
+                    let kind = serde_json::to_value(&r).ok().and_then(|v| v.get("cmd").and_then(|c| c.as_str().map(String::from)));
+                    log::info!("HTTP request: {}", kind.unwrap_or_default());
                     let resp = sh.handle(r);
                     json(req, if resp.ok { 200 } else { 400 }, &resp)
                 }

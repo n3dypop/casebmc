@@ -9,7 +9,7 @@ use crate::util::{read_i64, read_trim, write_sysfs};
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const LEVEL_NAMES: [&str; 5] = ["off", "low", "medium", "high", "full"];
 pub const MAX_LEVEL: u8 = 4;
@@ -235,6 +235,8 @@ pub struct Controller {
     critical_reported: bool,
     pub status: FanStatus,
     simulate: bool,
+    /// When the GPIO chip and the PWM fan were last looked for.
+    last_search: Instant,
 }
 
 impl Controller {
@@ -260,6 +262,35 @@ impl Controller {
             critical_reported: false,
             status: FanStatus::default(),
             simulate,
+            last_search: Instant::now(),
+        }
+    }
+
+    /// Whether a GPIO chip is in use.
+    pub fn has_chip(&self) -> bool {
+        self.chip.is_some()
+    }
+
+    /// Looks again, once a minute, for devices that were missing at start
+    /// (`find_chip` for the GPIO chip when one is wanted).
+    pub fn rediscover(&mut self, find_chip: Option<&dyn Fn() -> Option<String>>) {
+        if self.simulate || self.last_search.elapsed() < Duration::from_secs(60) {
+            return;
+        }
+        if self.chip.is_none() || self.pwm.is_none() {
+            self.last_search = Instant::now();
+        }
+        if self.chip.is_none() {
+            if let Some(chip) = find_chip.and_then(|f| f()) {
+                log::info!("GPIO chip {} found", chip);
+                self.chip = Some(chip);
+            }
+        }
+        if self.pwm.is_none() {
+            self.pwm = PwmFan::find();
+            if self.pwm.is_some() {
+                log::info!("Pi 5 PWM fan found");
+            }
         }
     }
 
@@ -402,7 +433,10 @@ impl Controller {
             }
         }
 
-        let fan_on = gpio_on(self.level, cfg.gpio_mode) || failsafe;
+        // The case fans follow casebmc's own curve (`temperature_source`)
+        // as well as the Pi 5 fan's level, which in kernel mode only
+        // follows the CPU.
+        let fan_on = gpio_on(self.level.max(self.curve_level), cfg.gpio_mode) || failsafe;
         let mut gpio_state = None;
         if let Some((pin, _, line)) = &self.fan_line {
             match line.set(fan_on) {

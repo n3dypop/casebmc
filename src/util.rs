@@ -43,9 +43,19 @@ pub fn write_sysfs(path: impl AsRef<Path>, value: &str) -> io::Result<()> {
 pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let name = path.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-    let tmp: PathBuf = dir.join(format!(".{}.tmp.{}", name.to_string_lossy(), std::process::id()));
+    // A new file with an unpredictable name that is never a link: the
+    // directory may belong to someone else (a user's home, edited by root).
+    let mut attempt = 0;
+    let (tmp, mut f): (PathBuf, File) = loop {
+        let suffix = random_bytes(6).map(|b| hex(&b)).unwrap_or_else(|_| format!("{}{}", std::process::id(), attempt));
+        let tmp = dir.join(format!(".{}.tmp.{}", name.to_string_lossy(), suffix));
+        match OpenOptions::new().write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).mode(mode).open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 5 => attempt += 1,
+            Err(e) => return Err(e),
+        }
+    };
     let result = (|| {
-        let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
@@ -59,6 +69,34 @@ pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// A limit on how many clients a listener serves at once.
+#[derive(Clone)]
+pub struct Slots(std::sync::Arc<std::sync::atomic::AtomicUsize>, usize);
+
+/// Held while a client is served; frees its slot when dropped.
+pub struct Slot(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Slots {
+    pub fn new(max: usize) -> Slots {
+        Slots(Default::default(), max)
+    }
+
+    pub fn take(&self) -> Option<Slot> {
+        use std::sync::atomic::Ordering;
+        if self.0.fetch_add(1, Ordering::SeqCst) >= self.1 {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Slot(self.0.clone()))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 pub fn unix_time() -> f64 {

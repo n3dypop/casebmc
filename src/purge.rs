@@ -183,6 +183,14 @@ impl Purge<'_> {
     /// Removes the lines matching `pred`, atomically, after a backup.
     fn edit_lines(&mut self, logical: &str, pred: impl Fn(&str) -> bool, what: &str) {
         let f = self.p(logical);
+        // A link (in a user's home, say) is not followed by root.
+        let Ok(meta) = fs::symlink_metadata(&f) else { return };
+        if !meta.is_file() {
+            if meta.file_type().is_symlink() {
+                self.warn(&format!("{} is a link; not followed, check it by hand", logical));
+            }
+            return;
+        }
         let Ok(text) = fs::read_to_string(&f) else { return };
         let hits: Vec<(usize, &str)> = text.lines().enumerate().filter(|(_, l)| pred(l)).collect();
         if hits.is_empty() {
@@ -202,9 +210,13 @@ impl Purge<'_> {
         }
         let mode = {
             use std::os::unix::fs::PermissionsExt;
-            fs::metadata(&f).map(|m| m.permissions().mode() & 0o7777).unwrap_or(0o644)
+            meta.permissions().mode() & 0o7777
         };
-        let r = self.backup(&f).and_then(|_| crate::util::atomic_write(&f, out.as_bytes(), mode));
+        let r = self.backup(&f).and_then(|_| crate::util::atomic_write(&f, out.as_bytes(), mode)).and_then(|_| {
+            // The new file keeps the old one's owner (a user's own file stays theirs).
+            use std::os::unix::fs::MetadataExt;
+            std::os::unix::fs::lchown(&f, Some(meta.uid()), Some(meta.gid()))
+        });
         match r {
             Ok(()) => self.done(&format!("removed the lines from {}", logical)),
             Err(e) => self.warn(&format!("could not rewrite {} ({}); left unchanged", logical, e)),
@@ -290,7 +302,11 @@ impl Purge<'_> {
     fn root_owned_cache(&mut self, home: &str) {
         use std::os::unix::fs::MetadataExt;
         let cache = format!("{}/.cache", home);
-        let Ok(meta) = fs::metadata(self.p(&cache)) else { return };
+        // Not followed if it is a link: root must not touch where it points.
+        let Ok(meta) = fs::symlink_metadata(self.p(&cache)) else { return };
+        if !meta.is_dir() {
+            return;
+        }
         let Ok(owner) = fs::metadata(self.p(home)) else { return };
         if owner.uid() == 0 {
             return;
@@ -315,7 +331,7 @@ impl Purge<'_> {
         if meta.uid() == 0 {
             self.found(&format!("{} is owned by root (created by the installer); programs of the user cannot write it", cache));
             if self.o.apply {
-                match std::os::unix::fs::chown(self.p(&cache), Some(owner.uid()), Some(owner.gid())) {
+                match std::os::unix::fs::lchown(self.p(&cache), Some(owner.uid()), Some(owner.gid())) {
                     Ok(()) => self.done(&format!("gave {} back to uid {}", cache, owner.uid())),
                     Err(e) => self.warn(&format!("cannot chown {}: {}", cache, e)),
                 }

@@ -94,6 +94,8 @@ pub struct Shared {
     /// The colors last sent to the LEDs (physical order), for `casebmc status`.
     pub rgb_frame: Mutex<Vec<rgb::Rgb>>,
     pub shutting_down: AtomicBool,
+    /// A critical shutdown is under way (it may take over a normal one).
+    critical_pending: AtomicBool,
     ui_tx: SyncSender<UiCmd>,
     dispatch_tx: Sender<Dispatch>,
     ups_tx: Sender<UpsCmd>,
@@ -147,6 +149,7 @@ impl Shared {
             rgb_frame: Mutex::new(Vec::new()),
             oled_vars: Mutex::new(BTreeMap::new()),
             shutting_down: AtomicBool::new(false),
+            critical_pending: AtomicBool::new(false),
             ui_tx,
             dispatch_tx,
             ups_tx,
@@ -212,10 +215,11 @@ impl Shared {
     }
 
     pub fn reload(&self) -> Result<(), String> {
-        let fresh = Layers::load(&self.paths)?;
+        // Read under the same lock as `config set`, so a change saved just
+        // before is not undone by an older read.
         self.change_config(
             |l| {
-                *l = fresh;
+                *l = Layers::load(&self.paths)?;
                 Ok(())
             },
             false,
@@ -311,13 +315,16 @@ impl Shared {
                 }
             }
             Request::ConfigSet { key, value } => {
-                if key == "api" || key.starts_with("api.") {
-                    return Response::err("the socket path can only be changed in the config file");
+                if config::file_only_key(&key) {
+                    return Response::err(format!(
+                        "`{}` can only be changed in the config file (sockets, secrets and where they are sent)",
+                        key
+                    ));
                 }
                 let r = self.change_config(|l| config::set_path(&mut l.state, &key, config::parse_value(&value)), true);
                 match r {
                     Ok(()) => {
-                        log::info!("config: {} = {}", key, value);
+                        log::info!("config: {} changed", key);
                         let restart = ["model", "hardware", "http", "nut"].iter().any(|p| key == *p || key.starts_with(&format!("{}.", p)));
                         Response::ok(json!({ "restart_needed": restart }))
                     }
@@ -354,7 +361,13 @@ impl Shared {
             }
             Request::History { seconds, points } => {
                 let since = unix_secs().saturating_sub(seconds.unwrap_or(3600));
-                let h = self.history.lock().unwrap_or_else(|e| e.into_inner()).query(since, points.unwrap_or(0).min(100_000));
+                // Averaged down to at most 20,000 points (0 too): an answer
+                // stays within what the clients read (a few MB).
+                let max = match points.unwrap_or(0) {
+                    0 => 20_000,
+                    n => n.min(20_000),
+                };
+                let h = self.history.lock().unwrap_or_else(|e| e.into_inner()).query(since, max);
                 Response::ok(h)
             }
             Request::HistoryClear => {
@@ -478,6 +491,28 @@ fn spawn(name: &str, sh: &Arc<Shared>, mut body: impl FnMut() + Send + 'static) 
         .expect("cannot start a thread")
 }
 
+/// Opens a device, trying again every 30 s until it works (a device node can
+/// appear after the daemon starts). `None` when the daemon stops first.
+fn open_retrying<T>(sh: &Shared, what: &str, mut open: impl FnMut(&Config) -> Result<T, String>) -> Option<T> {
+    let mut tries = 0u32;
+    loop {
+        match open(&sh.cfg()) {
+            Ok(d) => {
+                if tries > 0 {
+                    log::info!("{}: available now", what);
+                }
+                return Some(d);
+            }
+            Err(e) if tries == 0 => log::warn!("{}: {}; trying again every 30 s", what, e),
+            Err(e) => log::debug!("{}: {}", what, e),
+        }
+        tries += 1;
+        if !sleep_unless(&sh.stop, Duration::from_secs(30)) {
+            return None;
+        }
+    }
+}
+
 fn gpio_chip(cfg: &Config) -> Option<String> {
     match gpio::find_header_chip(&cfg.hardware.gpio_chip) {
         Ok(c) => Some(c.path),
@@ -500,10 +535,13 @@ fn fan_thread(sh: Arc<Shared>) -> impl FnMut() + Send {
     move || {
         let cfg = sh.cfg();
         let feats = sh.model.features;
-        let chip = if sh.simulate || !(feats.gpio_fan || feats.fan_led) { None } else { gpio_chip(&cfg) };
+        let wants_chip = !sh.simulate && (feats.gpio_fan || feats.fan_led);
+        let chip = if wants_chip { gpio_chip(&cfg) } else { None };
         let mut c = fan::Controller::new(chip, sh.simulate);
         while !sh.stopping() {
             let cfg = sh.cfg();
+            let find = || gpio::find_header_chip(&cfg.hardware.gpio_chip).ok().map(|c| c.path);
+            c.rediscover(if wants_chip && !c.has_chip() { Some(&find) } else { None });
             let sim = sh.simulate.then(|| simulated_temperature(sh.started));
             let alerts = c.tick(&cfg.fan, feats.gpio_fan, feats.fan_led, cfg.alerts.temperature_critical, sim);
             *sh.fan.write().unwrap_or_else(|e| e.into_inner()) = c.status.clone();
@@ -738,29 +776,19 @@ fn rgb_thread(sh: Arc<Shared>) -> impl FnMut() + Send {
         if !feats.ws2812 && !feats.i2c_rgb {
             return;
         }
-        let cfg = sh.cfg();
-        let mut out = if sh.simulate {
-            RgbOut::Sim
+        let out = if sh.simulate {
+            Some(RgbOut::Sim)
         } else if feats.ws2812 {
-            match Ws2812::open(&cfg.hardware.spi_device, cfg.rgb.spi_hz) {
-                Ok(w) => {
-                    log::info!("RGB LEDs: WS2812 on {} at {} Hz", cfg.hardware.spi_device, cfg.rgb.spi_hz);
-                    RgbOut::Spi(w)
-                }
-                Err(e) => {
-                    log::warn!("RGB LEDs: cannot open {}: {}", cfg.hardware.spi_device, e);
-                    return;
-                }
-            }
+            open_retrying(&sh, "RGB LEDs", |cfg| {
+                let w = Ws2812::open(&cfg.hardware.spi_device, cfg.rgb.spi_hz)
+                    .map_err(|e| format!("cannot open {}: {}", cfg.hardware.spi_device, e))?;
+                log::info!("RGB LEDs: WS2812 on {} at {} Hz", cfg.hardware.spi_device, cfg.rgb.spi_hz);
+                Ok(RgbOut::Spi(w))
+            })
         } else {
-            match I2cRgb::open(cfg.hardware.i2c_bus) {
-                Ok(d) => RgbOut::I2c(d),
-                Err(e) => {
-                    log::warn!("RGB LEDs: {}", e);
-                    return;
-                }
-            }
+            open_retrying(&sh, "RGB LEDs", |cfg| I2cRgb::open(cfg.hardware.i2c_bus).map(RgbOut::I2c).map_err(|e| e.to_string()))
         };
+        let Some(mut out) = out else { return };
         let t0 = Instant::now();
         let mut dark = false;
         let mut errors = 0u32;
@@ -798,10 +826,12 @@ fn rgb_thread(sh: Arc<Shared>) -> impl FnMut() + Send {
                             r
                         }
                     } else if !dark {
-                        dark = true;
                         sent = None;
                         sh.rgb_frame.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                        w.show(&vec![Rgb::default(); cfg.rgb.led_count as usize])
+                        let r = w.show(&vec![Rgb::default(); cfg.rgb.led_count as usize]);
+                        // Dark only once the LEDs took it; otherwise try again.
+                        dark = r.is_ok();
+                        r
                     } else {
                         Ok(())
                     }
@@ -1015,13 +1045,10 @@ fn nas_button_thread(sh: Arc<Shared>) -> impl FnMut() + Send {
         if !sh.model.features.nas_mcu || sh.simulate {
             return;
         }
-        let cfg = sh.cfg();
-        let dev = match crate::hw::i2c::I2c::open(cfg.hardware.i2c_bus, 0x6A) {
-            Ok(d) => d,
-            Err(e) => {
-                log::warn!("NAS MCU: {}", e);
-                return;
-            }
+        let Some(dev) =
+            open_retrying(&sh, "NAS MCU", |cfg| crate::hw::i2c::I2c::open(cfg.hardware.i2c_bus, 0x6A).map_err(|e| e.to_string()))
+        else {
+            return;
         };
         let mut last = 0u8;
         let mut errors = 0u32;
@@ -1070,6 +1097,28 @@ impl Drop for UpsHandle {
             }
             log::error!("could not reconnect external power after the test; check the UPS board");
         }
+    }
+}
+
+/// Reconnects the external input and records the end of a power-failure
+/// test. While the input stays disconnected `testing` stays set, so the UPS
+/// loop tries again on its next pass (and the drop handler at the end).
+fn end_power_test(h: &mut UpsHandle, sh: &Shared, cfg: &crate::config::UpsConfig, s: Option<&UpsStatus>, note: &str) {
+    let restored = (0..5).any(|_| h.b.set_vbus(true).is_ok());
+    let was_cut = h.testing;
+    h.testing = !restored;
+    let mut guard = sh.power_test.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_mut() {
+        Some(t) if !t.finished => {
+            let note = if restored { note.to_string() } else { format!("{}, INPUT NOT RECONNECTED (retrying)", note) };
+            match s {
+                Some(s) => t.finish(s, cfg, &note),
+                None => t.abort(&note),
+            }
+            log::warn!("{}", t.result.clone().unwrap_or_default());
+        }
+        _ if restored && was_cut => log::warn!("power-failure test: external power reconnected"),
+        _ => {}
     }
 }
 
@@ -1137,10 +1186,15 @@ fn ups_thread(sh: Arc<Shared>, rx: Receiver<UpsCmd>) -> impl FnMut() + Send {
                             (_, true) => Err("a test is already running".to_string()),
                             (None, _) => Err("no UPS reading yet".to_string()),
                             (Some(s), false) => PowerTest::check_start(s, secs, &cfg.ups).and_then(|_| {
-                                h.b.set_vbus(false).map_err(|e| format!("cannot disconnect the input: {}", e))?;
-                                h.testing = true;
-                                log::warn!("power-failure test started for {} s", secs);
+                                // Armed before the cut: a lost acknowledgement can
+                                // leave the input off, and the loop must restore it.
                                 *sh.power_test.lock().unwrap_or_else(|e| e.into_inner()) = Some(PowerTest::new(s, secs));
+                                h.testing = true;
+                                if let Err(e) = h.b.set_vbus(false) {
+                                    end_power_test(&mut h, &sh, &cfg.ups, Some(s), "test not started");
+                                    return Err(format!("cannot disconnect the input: {}", e));
+                                }
+                                log::warn!("power-failure test started for {} s", secs);
                                 Ok(())
                             }),
                         };
@@ -1157,6 +1211,16 @@ fn ups_thread(sh: Arc<Shared>, rx: Receiver<UpsCmd>) -> impl FnMut() + Send {
                     Err(e) => log::warn!("UPS settings: {}", e),
                 }
             }
+            if h.testing {
+                // Ends on time even when readings fail, and stops early
+                // without readings rather than run the battery blind.
+                let overdue = sh.power_test.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_none_or(|t| t.overdue());
+                if overdue || errors >= 3 {
+                    let last = sh.ups.read().unwrap_or_else(|e| e.into_inner()).clone();
+                    let note = if overdue { "test finished" } else { "test aborted: no UPS readings" };
+                    end_power_test(&mut h, &sh, &cfg.ups, last.as_ref(), note);
+                }
+            }
             match h.b.read(&cfg.ups) {
                 Ok(s) => {
                     errors = 0;
@@ -1170,14 +1234,14 @@ fn ups_thread(sh: Arc<Shared>, rx: Receiver<UpsCmd>) -> impl FnMut() + Send {
                         }
                     }
                     if h.testing {
-                        let mut guard = sh.power_test.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(t) = guard.as_mut() {
-                            if t.sample(&s, &cfg.ups) {
-                                let restored = (0..5).any(|_| h.b.set_vbus(true).is_ok());
-                                h.testing = !restored;
-                                t.finish(&s, &cfg.ups, if restored { "test finished" } else { "test finished, INPUT NOT RECONNECTED" });
-                                log::warn!("{}", t.result.clone().unwrap_or_default());
-                            }
+                        let done = sh
+                            .power_test
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .as_mut()
+                            .is_some_and(|t| !t.finished && t.sample(&s, &cfg.ups));
+                        if done {
+                            end_power_test(&mut h, &sh, &cfg.ups, Some(&s), "test finished");
                         }
                     } else {
                         for e in mon.update(&s, request, &cfg.ups, Instant::now()) {
@@ -1243,7 +1307,13 @@ fn dispatch_thread(sh: Arc<Shared>, rx: Receiver<Dispatch>) -> impl FnMut() + Se
                     let _ = sh.notify_tx.try_send((sh.message(&nn, &e.detail), None));
                     None
                 };
+                let power = action.is_power();
                 run_action(&sh, action, format!("{} {}", e.name, e.detail).trim(), reply);
+                // A gesture that ends without a power action takes down the
+                // "POWER OFF" screen a long press may have put up.
+                if e.name.starts_with("button.") && e.name.ends_with("_released") && !power && !sh.shutting_down.load(Ordering::SeqCst) {
+                    sh.ui(UiCmd::CancelShutdown);
+                }
             }
             Dispatch::Action(a, why) => run_action(&sh, a, &why, None),
             Dispatch::Wake => {}
@@ -1269,11 +1339,18 @@ fn run_action(sh: &Arc<Shared>, a: Action, why: &str, notified: Option<Receiver<
 }
 
 fn power_action(sh: &Arc<Shared>, a: Action, why: &str, notified: Option<Receiver<Vec<String>>>) {
+    let critical = a == Action::ShutdownCritical;
     if sh.shutting_down.swap(true, Ordering::SeqCst) {
-        return;
+        // A normal request already pending can still be refused by an
+        // inhibitor; a critical one must not be lost behind it.
+        if !critical || sh.critical_pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        log::warn!("critical shutdown takes over the pending power action");
+    } else if critical {
+        sh.critical_pending.store(true, Ordering::SeqCst);
     }
     let cfg = sh.cfg();
-    let critical = a == Action::ShutdownCritical;
     sh.ui(UiCmd::ShowShutdown);
     let notified = notified.or_else(|| {
         if a == Action::Reboot || !cfg.notify.events.iter().any(|e| e == "shutdown") {
@@ -1300,52 +1377,75 @@ fn power_action(sh: &Arc<Shared>, a: Action, why: &str, notified: Option<Receive
             Ok(()) => {
                 log::warn!("dry run: not powering off");
                 std::thread::sleep(Duration::from_secs(3));
-                sh.shutting_down.store(false, Ordering::SeqCst);
-                sh.ui(UiCmd::CancelShutdown);
+                power_done(&sh, critical);
             }
             Err(e) => {
                 log::error!("power off refused: {}", e);
                 sh.events.lock().unwrap_or_else(|e| e.into_inner()).push(Event::new("power_refused", e));
-                sh.shutting_down.store(false, Ordering::SeqCst);
-                sh.ui(UiCmd::CancelShutdown);
+                power_done(&sh, critical);
             }
         }
     });
 }
 
+/// A power request ended without powering off.
+fn power_done(sh: &Shared, critical: bool) {
+    if critical {
+        sh.critical_pending.store(false, Ordering::SeqCst);
+    } else if sh.critical_pending.load(Ordering::SeqCst) {
+        // The critical request that took over is still running.
+        return;
+    }
+    sh.shutting_down.store(false, Ordering::SeqCst);
+    sh.ui(UiCmd::CancelShutdown);
+}
+
 // ---------------------------------------------------------------------------
 // Control socket
 
-fn socket_thread(sh: Arc<Shared>) -> impl FnMut() + Send {
+/// Creates the control socket. Done before the daemon reports ready, so a
+/// start that cannot offer the socket fails visibly.
+fn bind_socket(socket: &str) -> Result<UnixListener, String> {
+    use std::os::unix::fs::FileTypeExt;
+    let path = std::path::PathBuf::from(socket);
+    if let Ok(m) = std::fs::symlink_metadata(&path) {
+        if !m.file_type().is_socket() {
+            return Err(format!("{} exists and is not a socket; not removing it", path.display()));
+        }
+        if UnixStream::connect(&path).is_ok() {
+            return Err(format!("{} is in use: is another casebmcd running?", path.display()));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let listener = UnixListener::bind(&path).map_err(|e| format!("cannot listen on {}: {}", path.display(), e))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).map_err(|e| format!("{}: {}", path.display(), e))?;
+    }
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    Ok(listener)
+}
+
+fn socket_thread(sh: Arc<Shared>, listener: UnixListener) -> impl FnMut() + Send {
+    let slots = crate::util::Slots::new(16);
     move || {
         let path = std::path::PathBuf::from(&sh.socket);
-        if path.exists() {
-            if UnixStream::connect(&path).is_ok() {
-                log::error!("{} is in use: is another casebmcd running?", path.display());
-                return;
-            }
-            let _ = std::fs::remove_file(&path);
-        }
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let listener = match UnixListener::bind(&path) {
-            Ok(l) => l,
-            Err(e) => {
-                log::error!("cannot listen on {}: {}", path.display(), e);
-                return;
-            }
-        };
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660));
-        }
-        let _ = listener.set_nonblocking(true);
         while !sh.stopping() {
             match listener.accept() {
                 Ok((stream, _)) => {
+                    let Some(slot) = slots.take() else {
+                        let mut s = stream;
+                        let _ = s.write_all(b"{\"ok\":false,\"error\":\"busy\"}\n");
+                        continue;
+                    };
                     let sh = sh.clone();
-                    let _ = std::thread::Builder::new().name("client".into()).spawn(move || serve_client(&sh, stream));
+                    let _ = std::thread::Builder::new().name("client".into()).spawn(move || {
+                        let _slot = slot;
+                        serve_client(&sh, stream)
+                    });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     let _ = crate::util::poll_in(listener.as_raw_fd(), Duration::from_secs(300));
@@ -1442,13 +1542,34 @@ pub fn pironman5_processes() -> Vec<String> {
     for e in dir.flatten() {
         let name = e.file_name();
         let Some(pid) = name.to_str().filter(|s| s.chars().all(|c| c.is_ascii_digit())) else { continue };
+        // The vendor service runs as root; anyone else's process (an editor
+        // with a vendor file open, say) is not it.
+        let root_owned = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(e.path()).is_ok_and(|m| m.uid() == 0)
+        };
+        if !root_owned {
+            continue;
+        }
         let Ok(cmd) = std::fs::read(e.path().join("cmdline")) else { continue };
-        let cmd = String::from_utf8_lossy(&cmd).replace('\0', " ");
-        if cmd.contains("/opt/pironman5/") || cmd.split_whitespace().next().is_some_and(|a| a.ends_with("/pironman5") || a == "pironman5") {
-            out.push(format!("{} {}", pid, cmd.trim()));
+        let cmd = String::from_utf8_lossy(&cmd).to_string();
+        if is_pironman5_cmdline(&cmd) {
+            out.push(format!("{} {}", pid, cmd.replace('\0', " ").trim()));
         }
     }
     out
+}
+
+/// Whether a NUL-separated command line is the pironman5 program: run by
+/// name, or as the script given to an interpreter, from its install path.
+fn is_pironman5_cmdline(cmd: &str) -> bool {
+    let args: Vec<&str> = cmd.split('\0').filter(|a| !a.is_empty()).take(2).collect();
+    let is_it = |a: &str| a.starts_with("/opt/pironman5/") || a == "pironman5" || a.ends_with("/pironman5");
+    match args.as_slice() {
+        [first, ..] if is_it(first) => true,
+        [first, second] => first.rsplit('/').next().is_some_and(|n| n.starts_with("python")) && is_it(second),
+        _ => false,
+    }
 }
 
 /// Resolves the model: `--model`, then the config, then detection.
@@ -1522,6 +1643,15 @@ pub fn run(opts: Options) -> Result<(), String> {
     }
 
     let fan = spawn("fan", &sh, fan_thread(sh.clone()));
+    let listener = match bind_socket(&sh.socket) {
+        Ok(l) => l,
+        Err(e) => {
+            // The fan thread has the case fans on; stop it and fail the start.
+            crate::util::request_stop(&sh.stop);
+            let _ = fan.join();
+            return Err(e);
+        }
+    };
     let mut threads = vec![
         spawn("sensors", &sh, sensor_thread(sh.clone())),
         spawn("oled", &sh, oled_thread(sh.clone(), rx.ui)),
@@ -1532,7 +1662,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         spawn("nas-mcu", &sh, nas_button_thread(sh.clone())),
         spawn("ups", &sh, ups_thread(sh.clone(), rx.ups)),
         spawn("dispatch", &sh, dispatch_thread(sh.clone(), rx.dispatch)),
-        spawn("socket", &sh, socket_thread(sh.clone())),
+        spawn("socket", &sh, socket_thread(sh.clone(), listener)),
         spawn("influxdb", &sh, influx_thread(sh.clone())),
         spawn("http", &sh, {
             let s = sh.clone();
@@ -1600,4 +1730,19 @@ pub fn run(opts: Options) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vendor_command_lines() {
+        assert!(is_pironman5_cmdline("/opt/pironman5/venv/bin/python3\0/opt/pironman5/venv/bin/pironman5\0start\0"));
+        assert!(is_pironman5_cmdline("pironman5\0start\0"));
+        assert!(is_pironman5_cmdline("/usr/bin/python3\0/usr/local/bin/pironman5\0"));
+        assert!(!is_pironman5_cmdline("vim\0/opt/pironman5/config.json\0"));
+        assert!(!is_pironman5_cmdline("sleep\0infinity\0/opt/pironman5/\0"));
+        assert!(!is_pironman5_cmdline(""));
+    }
 }

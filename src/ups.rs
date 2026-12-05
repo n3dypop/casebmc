@@ -337,18 +337,35 @@ impl Backend {
     }
 }
 
+/// One sequence plays at a time; one asked for meanwhile is dropped.
+static PLAYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn play_detached(bus: u32, addr: u16, seq: Vec<(u32, u32)>) -> io::Result<()> {
-    let dev = I2c::open(bus, addr)?;
-    std::thread::Builder::new().name("buzzer".into()).spawn(move || {
-        for (f, d) in seq {
-            if dev.write_word_data(13, f.min(65534) as u16).is_err() {
-                break;
+    use std::sync::atomic::Ordering;
+    if PLAYING.swap(true, Ordering::SeqCst) {
+        log::debug!("buzzer busy; sequence dropped");
+        return Ok(());
+    }
+    let r = I2c::open(bus, addr).and_then(|dev| {
+        std::thread::Builder::new().name("buzzer".into()).spawn(move || {
+            // Total length bounded: at most 30 s of sound.
+            let mut left = Duration::from_secs(30);
+            for (f, d) in seq {
+                let d = Duration::from_millis(d as u64).min(left);
+                if d.is_zero() || dev.write_word_data(13, f.min(65534) as u16).is_err() {
+                    break;
+                }
+                std::thread::sleep(d);
+                left -= d;
             }
-            std::thread::sleep(Duration::from_millis(d as u64));
-        }
-        let _ = dev.write_word_data(13, 0);
-    })?;
-    Ok(())
+            let _ = dev.write_word_data(13, 0);
+            PLAYING.store(false, Ordering::SeqCst);
+        })
+    });
+    if r.is_err() {
+        PLAYING.store(false, Ordering::SeqCst);
+    }
+    r.map(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -362,7 +379,9 @@ pub struct Monitor {
     activated_sent: bool,
     low_sent: bool,
     critical_count: u32,
-    critical_sent: bool,
+    /// When `ups.critical_battery` was last raised; raised again every
+    /// minute while the condition lasts, so a refused shutdown is retried.
+    critical_sent: Option<Instant>,
     insufficient_since: Option<Instant>,
     insufficient_sent: bool,
     request: (u8, u32),
@@ -397,7 +416,7 @@ impl Monitor {
                         self.activated_sent = false;
                         self.low_sent = false;
                         self.critical_count = 0;
-                        self.critical_sent = false;
+                        self.critical_sent = None;
                     } else {
                         out.push("ups.power_disconnected");
                         self.outage_start = Some(now);
@@ -418,18 +437,22 @@ impl Monitor {
         }
 
         // Low battery: warn once per outage, 10 points above the threshold.
+        // Running on battery counts as an outage even while a weak supply
+        // still shows as present.
+        let draining = outage || s.on_battery;
         let warn_at = cfg.shutdown_percentage.saturating_add(10);
-        if outage && s.percent <= warn_at && !self.low_sent {
+        if draining && s.percent <= warn_at && !self.low_sent {
             out.push("ups.low_battery");
             self.low_sent = true;
         }
 
         // Critical: at or below the threshold while running on battery.
-        if outage && s.on_battery && s.percent <= cfg.shutdown_percentage {
+        if s.on_battery && s.percent <= cfg.shutdown_percentage {
             self.critical_count += 1;
-            if self.critical_count >= confirm && !self.critical_sent {
+            let due = self.critical_sent.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60));
+            if self.critical_count >= confirm && due {
                 out.push("ups.critical_battery");
-                self.critical_sent = true;
+                self.critical_sent = Some(now);
             }
         } else {
             self.critical_count = 0;
@@ -520,6 +543,17 @@ impl PowerTest {
         self.started.elapsed().as_secs() >= self.seconds || s.percent <= cfg.shutdown_percentage.saturating_add(10)
     }
 
+    /// Whether the test time is up (checked without a reading too).
+    pub fn overdue(&self) -> bool {
+        self.finished || self.started.elapsed().as_secs() >= self.seconds
+    }
+
+    /// Ends the test without a final reading.
+    pub fn abort(&mut self, note: &str) {
+        self.result = Some(format!("{} after {:.0}s", note, self.started.elapsed().as_secs_f64()));
+        self.finished = true;
+    }
+
     pub fn finish(&mut self, s: &UpsStatus, cfg: &UpsConfig, note: &str) {
         let elapsed = self.started.elapsed().as_secs_f64();
         let avg = if self.samples > 0 { self.sum_discharge_ma as f64 / self.samples as f64 } else { 0.0 };
@@ -600,6 +634,23 @@ mod tests {
         assert!(m.update(&st(false, 10), 0, &cfg, at(11)).is_empty());
         assert_eq!(m.update(&st(false, 9), 0, &cfg, at(12)), vec!["ups.critical_battery"]);
         assert!(m.update(&st(false, 9), 0, &cfg, at(13)).is_empty());
+    }
+
+    #[test]
+    fn weak_supply_still_shuts_down_and_retries() {
+        let cfg = UpsConfig::default();
+        let mut m = Monitor::new();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        // Input still shows as present, but the battery carries the Pi.
+        let weak = |pct| UpsStatus { on_battery: true, ..st(true, pct) };
+        assert_eq!(m.update(&weak(15), 0, &cfg, at(0)), vec!["ups.low_battery"]);
+        assert!(m.update(&weak(9), 0, &cfg, at(1)).is_empty());
+        assert!(m.update(&weak(9), 0, &cfg, at(2)).is_empty());
+        assert_eq!(m.update(&weak(9), 0, &cfg, at(3)), vec!["ups.critical_battery"]);
+        assert!(m.update(&weak(9), 0, &cfg, at(30)).is_empty());
+        // Still critical a minute later (the shutdown was refused): again.
+        assert_eq!(m.update(&weak(8), 0, &cfg, at(63)), vec!["ups.critical_battery"]);
     }
 
     #[test]

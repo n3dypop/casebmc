@@ -4,6 +4,10 @@ set -e
 if [ "$1" = "remove" ]; then
     # Stopping casebmcd leaves the case fans on (fail-safe).
     systemctl disable --now casebmcd.service >/dev/null 2>&1 || true
+    # Installing again enables it again (an upgrade keeps the admin's choice).
+    if [ -d /var/lib/casebmc ]; then
+        touch /var/lib/casebmc/.removed
+    fi
 fi
 
 exit 0

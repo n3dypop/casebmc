@@ -914,7 +914,7 @@ fn bootcfg(ctx: &Ctx, b: BootArgs) -> Result<(), String> {
         }
         BootCmd::Apply { dry_run } => {
             for o in crate::bootcfg::own_overlays(model.boot_config) {
-                for n in crate::bootcfg::install_overlay(root, &o, dry_run)? {
+                for n in crate::bootcfg::install_overlay(root, &file, &text, &o, dry_run)? {
                     println!("{}{}", if dry_run { "would " } else { "" }, n);
                 }
             }
@@ -940,7 +940,7 @@ fn bootcfg(ctx: &Ctx, b: BootArgs) -> Result<(), String> {
         }
         BootCmd::SyncOverlays => {
             for o in crate::bootcfg::own_overlays(model.boot_config) {
-                crate::bootcfg::install_overlay(root, &o, false)?;
+                crate::bootcfg::install_overlay(root, &file, &text, &o, false)?;
             }
         }
     }

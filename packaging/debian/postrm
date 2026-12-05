@@ -2,7 +2,7 @@
 set -e
 
 if [ "$1" = "purge" ]; then
-    rm -rf /var/lib/casebmc
+    rm -rf /var/lib/casebmc /var/lib/casebmc-boot
     echo "casebmc: the casebmc block in config.txt (if any) is kept; remove it with an editor or reinstall and run \`casebmc bootcfg remove\`." >&2
 fi
 systemctl daemon-reload >/dev/null 2>&1 || true

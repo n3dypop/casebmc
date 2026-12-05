@@ -94,13 +94,29 @@ VER=${VER%_"$ARCH".deb}
 case $VER in
     "" | *[!A-Za-z0-9.+~-]*) die "bad package name: $FILE" ;;
 esac
+# A release v0.2.0-rc.1 holds the package version 0.2.0~rc.1.
+if [ -n "$WANT" ] && [ "$VER" != "$(echo "$WANT" | sed 's/-/~/')" ]; then
+    die "release v$WANT holds casebmc $VER, not $WANT"
+fi
 
-HAVE=$(dpkg-query -W -f '${Version}' casebmc 2>/dev/null || true)
+# Only an installed package counts (a removed one can leave its
+# configuration and a version behind).
+HAVE=$(dpkg-query -W -f '${db:Status-Status} ${Version}' casebmc 2>/dev/null || true)
+case $HAVE in
+    "installed "*) HAVE=${HAVE#installed } ;;
+    *) HAVE= ;;
+esac
 echo "installed: ${HAVE:-none}"
 echo "release:   $VER"
-if [ -z "$WANT" ] && [ -n "$HAVE" ] && dpkg --compare-versions "$HAVE" ge "$VER"; then
-    echo "casebmc is up to date"
-    exit 0
+if [ -n "$HAVE" ]; then
+    if [ -n "$WANT" ] && [ "$HAVE" = "$VER" ]; then
+        echo "casebmc $VER is already installed"
+        exit 0
+    fi
+    if [ -z "$WANT" ] && dpkg --compare-versions "$HAVE" ge "$VER"; then
+        echo "casebmc is up to date"
+        exit 0
+    fi
 fi
 if [ "$CHECK" = 1 ]; then
     echo "update available"

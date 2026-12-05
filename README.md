@@ -12,8 +12,11 @@ from scratch; it is not affiliated with SunFounder.
 ## Why
 
 - **Fans fail safe.** The fan loop runs on its own thread. If casebmcd stops,
-  crashes or loses the temperature, the case fans are switched on. systemd's
-  watchdog follows the fan loop.
+  panics or loses the temperature, the case fans are switched on. When it is
+  killed outright (or the watchdog finds the fan loop stuck for 30 s), the
+  fan GPIO keeps its last state until systemd restarts casebmcd about two
+  seconds later, which first switches the case fans on. With the default
+  `fan.gpio_mode = "always_on"` they are never switched off at all.
 - **The kernel keeps the Pi 5 fan.** By default the kernel's thermal governor
   and trip points drive it. `fan.pwm_min_level` and `fan.pwm_control =
   "casebmc"` can only add cooling on top: casebmc never turns the fan lower
@@ -101,7 +104,9 @@ casebmc doctor                 # devices, permissions, leftovers
 casebmc status
 ```
 
-Add yourself to the `casebmc` group to use `casebmc` without sudo.
+Add yourself to the `casebmc` group to use `casebmc` without sudo. The group
+controls the daemon, including shutdown and reboot, and can read
+`/etc/casebmc/casebmc.toml`.
 
 ### Power key
 
@@ -134,7 +139,11 @@ sudo systemctl reload casebmcd
 
 Secrets (SMTP and MQTT passwords, the API token, the InfluxDB token) live in
 their own files, mode 0640, owner root, group casebmc, or come from systemd
-credentials (`LoadCredential=`).
+credentials (`LoadCredential=`). Members of the casebmc group can read such
+files; to keep a secret from them, make the file `0600 root:root` and pass it
+with `LoadCredential=` in a drop-in for `casebmcd.service`. Secret files and
+the places secrets are sent to can only be changed in the config file, not
+with `casebmc config set` or the HTTP API.
 
 ### Events and actions
 
@@ -220,7 +229,10 @@ Add `--json` for machine-readable output.
 - **Prometheus**: `GET /metrics` (`casebmc_*` metrics) when `http.enable`.
 - **HTTP API**: `GET /api/v1/status|events|history|config`,
   `POST /api/v1/request` with the same JSON requests as the socket. Needs
-  `Authorization: Bearer <token>`; changes also need `http.allow_control`.
+  `Authorization: Bearer <token>`, except status and history while
+  `http.status_page` is on; changes also need `http.allow_control` (off by
+  default). Sockets, secret files and where secrets are sent (mail server,
+  webhook, MQTT, InfluxDB) can only be changed in the config file.
 - **Status page**: `GET /`: readings, history charts with CSV download and,
   with the token and `http.allow_control`, settings and actions (reboot,
   shutdown, LEDs, display). Also used by `casebmc kiosk`.
@@ -292,9 +304,12 @@ cargo run --bin casebmc -- --socket /tmp/casebmc.sock status
 `--simulate` needs no hardware: temperature and UPS are simulated and
 nothing is powered off.
 
-Releases: set `version` in Cargo.toml and push the tag `vX.Y.Z`. The release
-workflow tests and builds the package on Debian 12 arm64 (so it installs on
-Bookworm and later) and publishes it with `SHA256SUMS` and `casebmc-update`.
+Releases: set `version` in Cargo.toml and push the tag `v` + that version
+(`v0.2.0`, or `v0.2.0-rc.1` for a pre-release). The release workflow runs
+every CI check on the tagged commit, builds the package on Debian 12 arm64
+(so it installs on Bookworm and later) and publishes it with `SHA256SUMS` and
+`casebmc-update`. Actions are pinned to commits and the Rust and cargo-deb
+versions are set in the workflows.
 
 ## License
 

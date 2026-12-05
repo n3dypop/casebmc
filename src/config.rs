@@ -735,7 +735,7 @@ impl Default for HttpConfig {
             listen: "127.0.0.1:8371".into(),
             token_file: "/etc/casebmc/api-token".into(),
             public_metrics: false,
-            allow_control: true,
+            allow_control: false,
             status_page: true,
         }
     }
@@ -915,10 +915,7 @@ pub fn parse_value(s: &str) -> Value {
 
 /// Sets `a.b.c = value` in a table value, creating intermediate tables.
 pub fn set_path(root: &mut Value, key: &str, value: Value) -> Result<(), String> {
-    let parts: Vec<&str> = key.split('.').collect();
-    if parts.iter().any(|p| p.is_empty()) {
-        return Err(format!("bad key `{}`", key));
-    }
+    let parts = key_parts(key)?;
     let mut cur = root;
     for p in &parts[..parts.len() - 1] {
         let t = cur.as_table_mut().ok_or_else(|| format!("`{}` is not a table", p))?;
@@ -945,7 +942,10 @@ pub fn unset_path(root: &mut Value, key: &str) -> bool {
         }
         removed
     }
-    rec(root, &key.split('.').collect::<Vec<_>>())
+    match key_parts(key) {
+        Ok(parts) => rec(root, &parts),
+        Err(_) => false,
+    }
 }
 
 pub fn get_path<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
@@ -976,6 +976,8 @@ pub fn validate(c: &Config) -> Vec<String> {
         // The kernel's trip points.
     } else if f.up.len() != 4 || f.down.len() != 4 {
         e.push("fan.up and fan.down need 4 thresholds each (or neither, for the kernel's)".into());
+    } else if !f.up.iter().chain(&f.down).all(|v| v.is_finite()) {
+        e.push("fan thresholds must be numbers".into());
     } else {
         for i in 0..4 {
             if f.down[i] >= f.up[i] {
@@ -1127,7 +1129,10 @@ pub fn validate(c: &Config) -> Vec<String> {
     if c.mqtt.enable && c.mqtt.host.is_empty() {
         e.push("mqtt.host must be set".into());
     }
-    if c.alerts.disk_full_percent < 0.0 || c.alerts.disk_full_percent > 100.0 {
+    if !c.alerts.temperature_critical.is_finite() {
+        e.push("alerts.temperature_critical must be a number".into());
+    }
+    if !(0.0..=100.0).contains(&c.alerts.disk_full_percent) {
         e.push("alerts.disk_full_percent must be 0-100".into());
     }
     if c.disks.interval == 0 {
@@ -1153,21 +1158,52 @@ pub fn redacted_json(c: &Config) -> serde_json::Value {
 }
 
 fn redact_url(s: &str) -> String {
-    // Hide user:pass@ and query strings, which often carry tokens.
-    let mut out = s.to_string();
-    if let Some(scheme_end) = out.find("://") {
-        let rest = &out[scheme_end + 3..];
-        if let Some(at) = rest.find('@') {
-            if rest[..at].find('/').is_none() {
-                out = format!("{}://******@{}", &out[..scheme_end], &rest[at + 1..]);
-            }
-        }
+    // Keep only the scheme and host: credentials, paths (Slack, Discord and
+    // many others put the token there) and queries are hidden.
+    let Some(scheme_end) = s.find("://") else {
+        return if s.is_empty() { String::new() } else { "******".into() };
+    };
+    let rest = &s[scheme_end + 3..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (user, host) = match rest[..end].rsplit_once('@') {
+        Some((_, h)) => ("******@", h),
+        None => ("", &rest[..end]),
+    };
+    let tail = if matches!(&rest[end..], "" | "/") { "" } else { "/******" };
+    format!("{}://{}{}{}", &s[..scheme_end], user, host, tail)
+}
+
+/// Settings that only the config file may change: the socket, files that
+/// hold secrets and the places those secrets are sent to. A control client
+/// changing them could read a secret or have it sent elsewhere.
+pub fn file_only_key(key: &str) -> bool {
+    const KEYS: &[&str] = &[
+        "api",
+        "notify.email.server",
+        "notify.email.port",
+        "notify.email.security",
+        "notify.email.username",
+        "notify.webhook.url",
+        "notify.webhook.headers",
+        "mqtt.host",
+        "mqtt.port",
+        "mqtt.username",
+        "influxdb.url",
+    ];
+    let last = key.rsplit('.').next().unwrap_or(key);
+    last.ends_with("_file") || KEYS.iter().any(|k| key == *k || key.starts_with(&format!("{}.", k)) || k.starts_with(&format!("{}.", key)))
+}
+
+/// Longest key and most levels a runtime setting may have.
+const MAX_KEY_LEN: usize = 128;
+const MAX_KEY_DEPTH: usize = 6;
+
+fn key_parts(key: &str) -> Result<Vec<&str>, String> {
+    let parts: Vec<&str> = key.split('.').collect();
+    if key.len() > MAX_KEY_LEN || parts.len() > MAX_KEY_DEPTH || parts.iter().any(|p| p.is_empty()) {
+        return Err(format!("bad key `{}`", key.chars().take(40).collect::<String>()));
     }
-    if let Some(q) = out.find('?') {
-        out.truncate(q);
-        out.push_str("?******");
-    }
-    out
+    Ok(parts)
 }
 
 #[cfg(test)]
@@ -1249,9 +1285,46 @@ mod tests {
     }
 
     #[test]
+    fn keys_are_bounded() {
+        let mut v = Value::Table(Default::default());
+        let deep = vec!["a"; 100_000].join(".");
+        assert!(set_path(&mut v, &deep, parse_value("1")).is_err());
+        assert!(!unset_path(&mut v, &deep));
+        assert!(set_path(&mut v, "a..b", parse_value("1")).is_err());
+        assert!(set_path(&mut v, "fan.gpio_mode", parse_value("1")).is_ok());
+    }
+
+    #[test]
+    fn secrets_and_destinations_are_file_only() {
+        for k in [
+            "api",
+            "api.socket",
+            "http.token_file",
+            "notify.email.password_file",
+            "notify.email.server",
+            "notify.webhook.url",
+            "notify.webhook.headers.Authorization",
+            "notify.webhook",
+            "notify",
+            "mqtt.host",
+            "influxdb.url",
+            "influxdb.token_file",
+        ] {
+            assert!(file_only_key(k), "{}", k);
+        }
+        for k in ["fan.gpio_mode", "notify.events", "notify.email.to", "mqtt.interval", "http.allow_control", "oled.pages"] {
+            assert!(!file_only_key(k), "{}", k);
+        }
+    }
+
+    #[test]
     fn url_redaction() {
-        assert_eq!(redact_url("https://u:p@h/x?token=1"), "https://******@h/x?******");
-        assert_eq!(redact_url("https://h/x"), "https://h/x");
+        assert_eq!(redact_url("https://u:p@h/x?token=1"), "https://******@h/******");
+        assert_eq!(redact_url("https://hooks.slack.com/services/T/B/secret"), "https://hooks.slack.com/******");
+        assert_eq!(redact_url("https://h/"), "https://h");
+        assert_eq!(redact_url("https://h"), "https://h");
+        assert_eq!(redact_url("https://h?k=1"), "https://h/******");
+        assert_eq!(redact_url(""), "");
     }
 }
 

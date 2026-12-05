@@ -379,6 +379,26 @@ pub struct Images {
     cache: HashMap<String, (Option<SystemTime>, Option<Bitmap>)>,
 }
 
+const MAX_IMAGE_BYTES: u64 = 64 * 1024;
+
+/// Reads an image file: never a link or a device or pipe (which could block
+/// the display), never more than the limit even if it grew meanwhile.
+fn read_image(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f =
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).map_err(|e| e.to_string())?;
+    if !f.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("not a regular file".into());
+    }
+    let mut data = Vec::new();
+    f.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+    if data.len() as u64 > MAX_IMAGE_BYTES {
+        return Err("larger than 64 KiB".into());
+    }
+    Ok(data)
+}
+
 impl Images {
     pub fn new(dir: PathBuf) -> Images {
         Images { dir, cache: HashMap::new() }
@@ -395,11 +415,15 @@ impl Images {
                     log::warn!("OLED image {}: not found", path.display());
                     None
                 }
-                Some(m) if m.len() > 64 * 1024 => {
+                Some(m) if !m.is_file() => {
+                    log::warn!("OLED image {}: not a regular file", path.display());
+                    None
+                }
+                Some(m) if m.len() > MAX_IMAGE_BYTES => {
                     log::warn!("OLED image {}: larger than 64 KiB", path.display());
                     None
                 }
-                Some(_) => match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|d| parse_pbm(&d)) {
+                Some(_) => match read_image(&path).and_then(|d| parse_pbm(&d)) {
                     Ok(b) => Some(b),
                     Err(e) => {
                         log::warn!("OLED image {}: {}", path.display(), e);

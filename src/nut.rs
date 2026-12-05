@@ -30,12 +30,20 @@ pub fn run(sh: Arc<Shared>) {
     };
     log::info!("NUT server on {} (UPS `{}`)", cfg.nut.listen, cfg.nut.ups_name);
     let _ = listener.set_nonblocking(true);
+    let slots = crate::util::Slots::new(16);
     while !sh.stopping() {
         match listener.accept() {
             Ok((s, peer)) => {
+                let Some(slot) = slots.take() else {
+                    log::debug!("NUT client {} refused: too many clients", peer);
+                    continue;
+                };
                 log::debug!("NUT client {}", peer);
                 let sh = sh.clone();
-                let _ = std::thread::Builder::new().name("nut-client".into()).spawn(move || client(&sh, s));
+                let _ = std::thread::Builder::new().name("nut-client".into()).spawn(move || {
+                    let _slot = slot;
+                    client(&sh, s)
+                });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(200)),
             Err(e) => {

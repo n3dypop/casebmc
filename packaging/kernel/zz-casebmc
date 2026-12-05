@@ -1,7 +1,11 @@
 #!/bin/sh
 # Copies casebmc device tree overlays to the boot partition again after a
 # kernel update (some setups rewrite the overlays directory).
-if [ -x /usr/bin/casebmc ] && [ -d /var/lib/casebmc/overlays ]; then
-    /usr/bin/casebmc bootcfg sync-overlays >/dev/null 2>&1 || true
-fi
+[ -x /usr/bin/casebmc ] || exit 0
+for f in /var/lib/casebmc-boot/overlays/casebmc-*.dtbo /boot/firmware/overlays/casebmc-*.dtbo /boot/overlays/casebmc-*.dtbo; do
+    if [ -e "$f" ]; then
+        /usr/bin/casebmc bootcfg sync-overlays >/dev/null 2>&1 || true
+        break
+    fi
+done
 exit 0

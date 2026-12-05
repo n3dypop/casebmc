@@ -1,9 +1,25 @@
 #!/bin/sh
 set -e
 
+# Starts or restarts the service the Debian way (policy-rc.d, chroots) when
+# the helper is there.
+invoke() {
+    if command -v deb-systemd-invoke >/dev/null 2>&1; then
+        deb-systemd-invoke "$1" casebmcd.service || true
+    else
+        systemctl "$1" casebmcd.service || true
+    fi
+}
+
 if [ "$1" = "configure" ]; then
     systemd-sysusers casebmc.conf >/dev/null 2>&1 || true
     systemd-tmpfiles --create casebmc.conf >/dev/null 2>&1 || true
+    # The file can hold webhook URLs and other details: readable by root and
+    # the casebmc group only. A mode the administrator chose is kept.
+    conf=/etc/casebmc/casebmc.toml
+    if [ -f "$conf" ] && [ "$(stat -c %U:%G:%a "$conf")" = root:root:644 ]; then
+        chgrp casebmc "$conf" && chmod 640 "$conf" || true
+    fi
     # Loaded at every boot from modules-load.d; load it now for this start.
     modprobe i2c-dev >/dev/null 2>&1 || true
     if command -v udevadm >/dev/null 2>&1; then
@@ -17,9 +33,16 @@ if [ "$1" = "configure" ]; then
         echo "  sudo systemctl disable --now pironman5" >&2
         echo "  sudo casebmc pironman5 purge          # report what it left behind" >&2
         echo "  sudo systemctl enable --now casebmcd" >&2
-    else
+    elif [ -z "$2" ] || [ -e /var/lib/casebmc/.removed ]; then
+        # First install, or installed again after a removal: enable and start.
+        rm -f /var/lib/casebmc/.removed
         systemctl enable casebmcd.service >/dev/null 2>&1 || true
-        systemctl restart casebmcd.service || true
+        invoke start
+    elif systemctl is-enabled --quiet casebmcd.service 2>/dev/null; then
+        # Upgrade: restart only what the administrator keeps enabled.
+        invoke restart
+    else
+        echo "casebmc: casebmcd is disabled, so it was left stopped." >&2
     fi
     echo "casebmc: check the boot configuration with \`casebmc bootcfg check\` and \`casebmc doctor\`."
 fi

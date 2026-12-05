@@ -100,9 +100,11 @@
 #enable = false
 #listen = "127.0.0.1:8371"
 #public_metrics = false
+# Changes over HTTP (settings, power, LEDs) also need this:
 #allow_control = false
-# The page at / and the readings and history it shows need no token. Its
-# settings and actions use the token and allow_control.
+# The page at / and the readings and history it shows (GET /api/v1/status and
+# /api/v1/history) need no token while this is on. Its settings and actions
+# use the token and allow_control.
 #status_page = true
 
 #[mqtt]
