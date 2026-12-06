@@ -1,13 +1,13 @@
 [package]
 name = "casebmc"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
-description = "BMC-style management for Raspberry Pi 5 cases (fans, OLED, RGB LEDs, power button, UPS) and the Docker Compose stacks of a home server."
+description = "A small BMC-style management daemon for Raspberry Pi 5 cases: fans, front panel OLED, RGB LEDs, power button, UPS and monitoring."
 repository = "https://github.com/n3dypop/casebmc"
 readme = "README.md"
-keywords = ["raspberry-pi", "bmc", "fan", "oled", "docker-compose"]
+keywords = ["raspberry-pi", "bmc", "fan", "oled", "ups"]
 categories = ["embedded", "hardware-support", "command-line-utilities"]
 default-run = "casebmc"
 
@@ -18,10 +18,6 @@ path = "src/bin/casebmc.rs"
 [[bin]]
 name = "casebmcd"
 path = "src/bin/casebmcd.rs"
-
-[[bin]]
-name = "casebmc-stack"
-path = "src/bin/casebmc-stack.rs"
 
 [features]
 default = ["notify"]
@@ -81,32 +77,4 @@ assets = [
     ["packaging/kernel/zz-casebmc", "etc/kernel/postinst.d/", "755"],
     ["overlays/*.dts", "usr/share/casebmc/overlays/", "644"],
     ["README.md", "usr/share/doc/casebmc/", "644"],
-]
-
-# casebmc-server: `cargo deb --variant server`. The same release carries both
-# packages; casebmc-update keeps them at one version. Raise the casebmc
-# version below when casebmc-server needs a newer casebmcd (a new key in the
-# configuration it shares).
-[package.metadata.deb.variants.server]
-name = "casebmc-server"
-extended-description = """\
-casebmc-server runs Docker Compose stacks as systemd units, with hooks around \
-start and stop and a monitor per stack that runs commands when the stack goes \
-up or down. casebmcd shows the monitors' states on the case's OLED, in its \
-status and in its metrics. It can also upgrade the apt packages every day \
-(off by default) and show when a reboot is needed. It runs as root; casebmcd \
-stays unprivileged."""
-depends = "$auto, systemd, apt, casebmc (>= 0.5.0), docker-compose-plugin | docker-compose"
-recommends = ""
-conf-files = []
-maintainer-scripts = "packaging/server/debian/"
-assets = [
-    ["target/release/casebmc-stack", "usr/sbin/", "755"],
-    ["packaging/systemd/casebmc-stack@.service", "lib/systemd/system/", "644"],
-    ["packaging/systemd/casebmc-stack-monitor@.service", "lib/systemd/system/", "644"],
-    ["packaging/systemd/casebmc-host-upgrade.service", "lib/systemd/system/", "644"],
-    ["packaging/systemd/casebmc-host-upgrade.timer", "lib/systemd/system/", "644"],
-    ["packaging/systemd/casebmc-host-status.service", "lib/systemd/system/", "644"],
-    ["packaging/systemd/casebmc-host-status.timer", "lib/systemd/system/", "644"],
-    ["packaging/server/20-server.toml", "usr/lib/casebmc/casebmc.d/", "644"],
 ]

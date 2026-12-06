@@ -108,16 +108,7 @@ enum Cmd {
         #[command(subcommand)]
         c: KioskCmd,
     },
-    /// Docker Compose stacks (the casebmc-server package): runs casebmc-stack.
-    #[command(disable_help_flag = true)]
-    Stack {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
 }
-
-/// Where casebmc-server installs `casebmc-stack`.
-const STACK_TOOL: &str = "/usr/sbin/casebmc-stack";
 
 #[derive(Subcommand)]
 enum ConfigCmd {
@@ -494,14 +485,6 @@ fn status_text(v: &Value) -> String {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
-    if let Cmd::Stack { args } = &cli.cmd {
-        use std::os::unix::process::CommandExt;
-        if !std::path::Path::new(STACK_TOOL).exists() {
-            return Err(format!("{} is missing: install the casebmc-server package", STACK_TOOL));
-        }
-        let err = std::process::Command::new(STACK_TOOL).args(args).exec();
-        return Err(format!("{}: {}", STACK_TOOL, err));
-    }
     let paths = Paths { config: cli.config.clone(), ..Paths::default() };
     let socket = cli.socket.clone().unwrap_or_else(|| {
         Layers::load(&paths)
@@ -878,7 +861,6 @@ fn run(cli: Cli) -> Result<(), String> {
                 KioskCmd::Launch { url } => crate::kiosk::launch(url.as_deref().unwrap_or(&def))?,
             }
         }
-        Cmd::Stack { .. } => unreachable!("run before the socket is needed"),
     }
     Ok(())
 }
@@ -1002,12 +984,6 @@ pub fn main() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stack_arguments_pass_through() {
-        let c = Cli::try_parse_from(["casebmc", "stack", "logs", "dns", "-f", "--help"]).unwrap();
-        assert!(matches!(c.cmd, Cmd::Stack { ref args } if args == &["logs", "dns", "-f", "--help"]));
-    }
 
     #[test]
     fn journal_arguments() {

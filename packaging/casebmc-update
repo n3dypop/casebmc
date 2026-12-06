@@ -1,12 +1,10 @@
 #!/bin/sh
 # casebmc-update: install or update casebmc from its GitHub releases.
 #
-# Each release carries casebmc_<version>_<arch>.deb,
-# casebmc-server_<version>_<arch>.deb and SHA256SUMS. This script reads
-# SHA256SUMS, downloads the packages for this machine, checks the sums and the
-# packages' own fields, and installs them with apt, keeping
-# /etc/casebmc/casebmc.toml as it is. casebmc-server is updated with casebmc
-# when it is installed, and installed with --server.
+# Each release carries casebmc_<version>_<arch>.deb and SHA256SUMS. This
+# script reads SHA256SUMS, downloads the package for this machine, checks the
+# sum and the package's own fields, and installs it with apt, keeping
+# /etc/casebmc/casebmc.toml as it is.
 set -eu
 
 REPO=${CASEBMC_REPO:-n3dypop/casebmc}
@@ -14,14 +12,12 @@ BASE=${CASEBMC_RELEASES:-https://github.com/$REPO/releases}
 
 usage() {
     cat <<EOF
-Usage: casebmc-update [--check] [--server] [--version VERSION] [--yes]
+Usage: casebmc-update [--check] [--version VERSION] [--yes]
 
 Installs the newest casebmc release from $BASE
-when it is newer than the installed one; casebmc-server too, when it is
-installed or --server is given.
+when it is newer than the installed one.
 
   --check            only report; exit 0 when up to date, 10 when an update is available
-  --server           also install casebmc-server (Docker Compose stacks)
   --version VERSION  install that release (tag vVERSION), also to go back to an older one
   -y, --yes          install without asking
   -h, --help         this text
@@ -37,13 +33,11 @@ die() {
 
 CHECK=0
 YES=0
-SERVER=0
 WANT=
 while [ $# -gt 0 ]; do
     case $1 in
         --check) CHECK=1 ;;
         -y | --yes) YES=1 ;;
-        --server) SERVER=1 ;;
         --version)
             [ $# -ge 2 ] || die "--version needs a value"
             WANT=${2#v}
@@ -90,12 +84,10 @@ else
 fi
 fetch "$URL/SHA256SUMS" "$TMP/SHA256SUMS" || die "cannot download $URL/SHA256SUMS"
 
-# "<sha256>  <package>_<version>_<arch>.deb" (sha256sum may put * before the name)
-sums() {
-    sed 's/ \*/  /' "$TMP/SHA256SUMS" | grep -E "^[0-9a-f]{64}  $1_[^ /]+_${ARCH}\.deb\$" | head -n 1 || true
-}
-LINE=$(sums casebmc)
+# "<sha256>  casebmc_<version>_<arch>.deb" (sha256sum may put * before the name)
+LINE=$(sed 's/ \*/  /' "$TMP/SHA256SUMS" | grep -E "^[0-9a-f]{64}  casebmc_[^ /]+_${ARCH}\.deb\$" | head -n 1 || true)
 [ -n "$LINE" ] || die "no package for $ARCH in $URL"
+SUM=${LINE%% *}
 FILE=${LINE##* }
 VER=${FILE#casebmc_}
 VER=${VER%_"$ARCH".deb}
@@ -107,50 +99,33 @@ if [ -n "$WANT" ] && [ "$VER" != "$(echo "$WANT" | sed 's/-/~/')" ]; then
     die "release v$WANT holds casebmc $VER, not $WANT"
 fi
 
-# The installed version of a package, empty if none (a removed one can leave
-# its configuration and a version behind).
-installed() {
-    v=$(dpkg-query -W -f '${db:Status-Status} ${Version}' "$1" 2>/dev/null || true)
-    case $v in
-        "installed "*) echo "${v#installed }" ;;
-    esac
-}
-
-# Whether the installed version $1 needs the release: another version when
-# one was asked for, otherwise an older one.
-needs() {
-    [ -z "$1" ] && return 0
-    if [ -n "$WANT" ]; then
-        [ "$1" != "$VER" ]
-    else
-        dpkg --compare-versions "$1" lt "$VER"
-    fi
-}
-
-HAVE=$(installed casebmc)
-HAVE_SERVER=$(installed casebmc-server)
-[ -z "$HAVE_SERVER" ] || SERVER=1
-echo "installed: casebmc ${HAVE:-none}$([ "$SERVER" = 0 ] || echo ", casebmc-server ${HAVE_SERVER:-none}")"
+# Only an installed package counts (a removed one can leave its
+# configuration and a version behind).
+HAVE=$(dpkg-query -W -f '${db:Status-Status} ${Version}' casebmc 2>/dev/null || true)
+case $HAVE in
+    "installed "*) HAVE=${HAVE#installed } ;;
+    *) HAVE= ;;
+esac
+echo "installed: ${HAVE:-none}"
 echo "release:   $VER"
-PKGS=
-needs "$HAVE" && PKGS=casebmc
-if [ "$SERVER" = 1 ] && needs "$HAVE_SERVER"; then
-    [ -n "$(sums casebmc-server)" ] || die "no casebmc-server for $ARCH in $URL"
-    PKGS="$PKGS casebmc-server"
-fi
-PKGS=${PKGS# }
-if [ -z "$PKGS" ]; then
-    echo "up to date"
-    exit 0
+if [ -n "$HAVE" ]; then
+    if [ -n "$WANT" ] && [ "$HAVE" = "$VER" ]; then
+        echo "casebmc $VER is already installed"
+        exit 0
+    fi
+    if [ -z "$WANT" ] && dpkg --compare-versions "$HAVE" ge "$VER"; then
+        echo "casebmc is up to date"
+        exit 0
+    fi
 fi
 if [ "$CHECK" = 1 ]; then
-    echo "update available: $PKGS"
+    echo "update available"
     exit 10
 fi
 
 if [ "$YES" = 0 ]; then
     [ -t 0 ] || die "not asking without a terminal; add --yes"
-    printf 'Install %s %s? [y/N] ' "$PKGS" "$VER"
+    printf 'Install casebmc %s? [y/N] ' "$VER"
     read -r answer
     case $answer in
         y | Y | yes) ;;
@@ -158,27 +133,16 @@ if [ "$YES" = 0 ]; then
     esac
 fi
 
-DEBS=
-for p in $PKGS; do
-    LINE=$(sums "$p")
-    SUM=${LINE%% *}
-    FILE=${LINE##* }
-    [ "$FILE" = "${p}_${VER}_${ARCH}.deb" ] || die "$FILE is not $p $VER"
-    fetch "$URL/$FILE" "$TMP/$FILE" || die "cannot download $URL/$FILE"
-    (cd "$TMP" && echo "$SUM  $FILE" | sha256sum -c --quiet -) || die "$FILE does not match SHA256SUMS"
-    [ "$(dpkg-deb -f "$TMP/$FILE" Package)" = "$p" ] || die "$FILE is not the $p package"
-    [ "$(dpkg-deb -f "$TMP/$FILE" Architecture)" = "$ARCH" ] || die "$FILE is not for $ARCH"
-    [ "$(dpkg-deb -f "$TMP/$FILE" Version)" = "$VER" ] || die "$FILE has another version inside"
-    chmod 644 "$TMP/$FILE"
-    DEBS="$DEBS $TMP/$FILE"
-done
+fetch "$URL/$FILE" "$TMP/$FILE" || die "cannot download $URL/$FILE"
+(cd "$TMP" && echo "$SUM  $FILE" | sha256sum -c --quiet -) || die "$FILE does not match SHA256SUMS"
+[ "$(dpkg-deb -f "$TMP/$FILE" Package)" = casebmc ] || die "$FILE is not the casebmc package"
+[ "$(dpkg-deb -f "$TMP/$FILE" Architecture)" = "$ARCH" ] || die "$FILE is not for $ARCH"
+[ "$(dpkg-deb -f "$TMP/$FILE" Version)" = "$VER" ] || die "$FILE has another version inside"
+chmod 644 "$TMP/$FILE"
 
-# shellcheck disable=SC2086 # one word per package file (no spaces in $TMP)
 DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades \
-    -o Dpkg::Options::=--force-confold $DEBS
-for p in $PKGS; do
-    echo "installed: $p $(dpkg-query -W -f '${Version}' "$p")"
-done
+    -o Dpkg::Options::=--force-confold "$TMP/$FILE"
+echo "installed: $(dpkg-query -W -f '${Version}' casebmc)"
 if systemctl is-enabled --quiet casebmcd 2>/dev/null; then
     systemctl is-active casebmcd >/dev/null && echo "casebmcd is running" || echo "casebmcd is not running: journalctl -u casebmcd" >&2
 fi

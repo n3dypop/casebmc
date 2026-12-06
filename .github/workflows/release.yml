@@ -1,8 +1,7 @@
 name: release
 
-# Push a tag vX.Y.Z (matching Cargo.toml) to publish casebmc_X.Y.Z_arm64.deb,
-# casebmc-server_X.Y.Z_arm64.deb and SHA256SUMS as a GitHub release.
-# `casebmc-update` installs from there.
+# Push a tag vX.Y.Z (matching Cargo.toml) to publish casebmc_X.Y.Z_arm64.deb
+# and SHA256SUMS as a GitHub release. `casebmc-update` installs from there.
 # A tag like v0.2.0-rc.1 makes a pre-release with package version 0.2.0~rc.1.
 
 on:
@@ -55,9 +54,8 @@ jobs:
         run: |
           mkdir dist
           cargo deb --locked --deb-version "$DEB_VERSION" --output dist/
-          cargo deb --locked --variant server --deb-version "$DEB_VERSION" --output dist/
           cp packaging/casebmc-update dist/
-          cd dist && sha256sum casebmc_*.deb casebmc-server_*.deb casebmc-update > SHA256SUMS && cat SHA256SUMS
+          cd dist && sha256sum casebmc_*.deb casebmc-update > SHA256SUMS && cat SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist
@@ -76,12 +74,10 @@ jobs:
           name: dist
           path: dist
       # Build provenance (Sigstore, no keys to manage):
-      # gh attestation verify casebmc_*.deb --repo OWNER/casebmc (and casebmc-server_*.deb)
+      # gh attestation verify casebmc_*.deb --repo OWNER/casebmc
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
-          subject-path: |
-            dist/casebmc_*.deb
-            dist/casebmc-server_*.deb
+          subject-path: dist/casebmc_*.deb
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}

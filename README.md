@@ -5,12 +5,6 @@ server: case fans with a fail-safe, the front panel OLED, RGB LEDs, the power
 button, PiPower 5 / UPS boards, notifications and metrics. It is one small
 native daemon (`casebmcd`) and a command-line tool (`casebmc`).
 
-The optional `casebmc-server` package adds what a small home server needs
-next to that: Docker Compose stacks started and stopped by systemd, with
-hooks and a monitor per stack whose state shows on the case, and an
-optional daily apt upgrade
-([below](#home-server-docker-compose-stacks)).
-
 It supports the hardware of the SunFounder Pironman 5 family and can replace
 the vendor `pironman5` software. casebmc is an independent project, written
 from scratch; it is not affiliated with SunFounder.
@@ -71,8 +65,7 @@ casebmc targets Raspberry Pi OS (Bookworm or later), Debian and Ubuntu on a
 Raspberry Pi 5.
 
 Each [release](https://github.com/n3dypop/casebmc/releases) carries the
-arm64 packages (`casebmc`, and `casebmc-server` for Docker Compose stacks),
-`casebmc-update` and `SHA256SUMS`. Download the script, read
+arm64 package, `casebmc-update` and `SHA256SUMS`. Download the script, read
 it, and let it install the newest release (it checks the SHA-256 sum and the
 package fields before `apt install`):
 
@@ -89,22 +82,16 @@ updates; `/etc/casebmc/casebmc.toml` is kept as it is:
 casebmc-update --check           # exit 10 when a newer release exists
 sudo casebmc-update              # install it
 sudo casebmc-update --version 0.1.0   # a given release, also an older one
-sudo casebmc-update --server     # also install casebmc-server
 ```
 
-Once casebmc-server is installed, `casebmc-update` updates both packages
-together.
-
 Each package also has a build provenance attestation:
-`gh attestation verify casebmc_*_arm64.deb --repo n3dypop/casebmc` (the same
-for `casebmc-server_*_arm64.deb`).
+`gh attestation verify casebmc_*_arm64.deb --repo n3dypop/casebmc`.
 
 Or build the package yourself (on the Pi, or any arm64 Linux):
 
 ```sh
 cargo install cargo-deb
 cargo deb
-cargo deb --variant server   # casebmc-server, if wanted
 sudo apt install ./target/debian/casebmc_*_arm64.deb
 ```
 
@@ -286,121 +273,6 @@ What casebmc does with them:
   `casebmc_services_problems` in `/metrics`, and `service_NAME` in the MQTT
   state.
 
-## Home server: Docker Compose stacks
-
-The `casebmc-server` package (`sudo casebmc-update --server`; it needs
-Docker's `docker-compose-plugin`) runs Docker Compose stacks as systemd
-units, each with a monitor whose state casebmc shows like any watched
-service. casebmcd itself stays unprivileged and never talks to Docker: the
-stacks and their monitors run as root in their own units, and casebmcd
-only reads the state files they write.
-
-A stack is a directory `<server.stacks_dir>/<name>/` (default `/srv/stacks`;
-the name is 1-32 of a-z, 0-9, `_` and `-`) holding `compose.yaml` and
-optionally:
-
-| File | |
-|---|---|
-| `hooks/pre-start`, `post-start` | run before and after the containers start; a failing `pre-start` stops the start |
-| `hooks/pre-stop`, `post-stop` | run around stopping; a failure does not keep the containers running |
-| `hooks/reload` | run by `casebmc stack reload`: re-read settings without stopping |
-| `monitor.conf` | how the monitor checks the stack, and what it runs on changes |
-
-Hooks and monitor commands run with `sh`, as root, in the stack's
-directory, with `STACK` and `STACK_DIR` (also `CASEBMC_STACK` and
-`CASEBMC_STACK_DIR`) set.
-
-```sh
-casebmc stack list               # every stack: enabled, active, monitor, containers
-sudo casebmc stack up dns        # start now and at every boot
-sudo casebmc stack down dns      # stop, and no longer at boot
-sudo casebmc stack restart dns   # after changing an image version, say
-casebmc stack health             # the monitors' states
-casebmc stack logs dns -f        # docker compose logs
-```
-
-`casebmc stack` runs `/usr/sbin/casebmc-stack`; `up`, `down`, `restart` and
-`reload` use sudo when not run as root. `casebmc-stack@<name>.service`
-starts a stack after Docker and the network, and stops it before them at
-shutdown; `docker compose up --wait` waits up to 180 s for the containers to
-be running and healthy. To order stacks after another service too (a VPN,
-say), add a drop-in such as
-`/etc/systemd/system/casebmc-stack@.service.d/10-after.conf`:
-
-```ini
-[Unit]
-After=tailscaled.service
-```
-
-The stack's unit starts `casebmc-stack-monitor@<name>.service`, which stops
-first, so its `ON_DOWN` runs while the stack and the network are still up.
-The monitor:
-
-- counts the stack as down at start and runs `ON_DOWN` (until it succeeds),
-  so the safe side holds until checks say otherwise; it reports `starting`
-  meanwhile;
-- makes it `up` after `UP_AFTER` passing checks in a row and runs `ON_UP`;
-  `down` after `DOWN_AFTER` failing ones and runs `ON_DOWN` (tried again at
-  the next check if it fails);
-- makes it `down` at once when Docker reports a container of the stack
-  killed, stopped, dead, out of memory or paused;
-- runs `ON_DOWN` when it ends, and leaves `stopped` when the stack was
-  stopped (or the host shuts down), `down` when the monitor or the stack
-  failed;
-- except when only the monitor restarts (`systemctl restart` of its unit, or
-  a package upgrade) while the stack keeps running and is `up`: then the old
-  monitor hands over without `ON_DOWN`, and the new one, if it starts within
-  2 minutes, begins `up` without the `ON_DOWN` at start.
-
-`monitor.conf`, `KEY=value` lines (`#` starts a comment):
-
-| Key | Default | |
-|---|---|---|
-| `CHECK` | every container running, and healthy if it has a health check | a command; exit status 0 means healthy. With the default, a health check still `starting` counts neither way (after a start, or Docker restarting) |
-| `ON_UP`, `ON_DOWN` | nothing | commands run when the state changes (at most 90 s) |
-| `INTERVAL` | 10 | seconds between checks (a `CHECK` gets at most 30 s) |
-| `UP_AFTER`, `DOWN_AFTER` | 3, 2 | checks in a row |
-| `RESTART_AFTER` | 0 (never) | restart the stack after this many failing checks in a row |
-
-States go to `<server.state_dir>/<name>.json` (default
-`/run/casebmc-server`), which the package's drop-in
-`/usr/lib/casebmc/casebmc.d/20-server.toml` adds to `services.dirs` with
-`services.stale_after = 120`. Put `server.stacks_dir` in a drop-in of your
-own, such as `/etc/casebmc/casebmc.d/50-site.toml`: unlike
-`/etc/casebmc/casebmc.toml`, drop-ins are readable by every user, so
-`casebmc stack list` finds the stacks without root.
-
-### Daily apt upgrade
-
-casebmc-server can also keep the host's apt packages up to date. It is off
-until switched on, best in a drop-in:
-
-```toml
-[host.upgrade]
-enable = true
-```
-
-`casebmc-host-upgrade.timer` then runs every day at about 04:00 (another
-time: `systemctl edit casebmc-host-upgrade.timer`, missed runs happen after
-the next boot): `apt-get update`, then `apt-get upgrade --with-new-pkgs`,
-keeping configuration files you changed. Upgrades that would remove packages
-are held back for `apt full-upgrade` by hand, and nothing reboots. The log is
-`journalctl -u casebmc-host-upgrade`.
-
-The result shows as the watched service `host-upgrade` (labelled `upgrade`
-on the OLED), renewed every 30 minutes and after each run:
-
-| State | When |
-|---|---|
-| `up` | the last upgrade worked; the detail names packages held back, if any |
-| `down` | the last upgrade failed, a reboot is needed (`/run/reboot-required`, from any upgrade), or none worked for three days |
-| `starting` | no upgrade has run yet |
-
-```sh
-casebmc stack host status        # last upgrade, held back, reboot needed
-sudo casebmc stack host upgrade  # upgrade now (also when the daily one is off)
-```
-
 ## Command line
 
 | Command | Does |
@@ -416,8 +288,6 @@ sudo casebmc stack host upgrade  # upgrade now (also when the daily one is off)
 | `casebmc bootcfg check\|apply\|remove` | config.txt lines for the model |
 | `casebmc kiosk enable` | full-screen status page on an attached display |
 | `casebmc pironman5 migrate` / `purge` | move from pironman5 |
-| `casebmc stack list\|up\|down\|logs NAME` | Docker Compose stacks (casebmc-server) |
-| `casebmc stack host status` / `host upgrade` | the daily apt upgrade (casebmc-server) |
 
 Add `--json` for machine-readable output.
 

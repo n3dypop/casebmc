@@ -1,8 +1,0 @@
-# Installed by casebmc-server: casebmcd shows the states of the stack
-# monitors (server.state_dir) on the OLED, in `casebmc status` and in metrics.
-# To change it, put a file of the same name in /etc/casebmc/casebmc.d/ (it
-# replaces this one) or set services.dirs in a later drop-in.
-[services]
-dirs = ["/run/casebmc-server"]
-# Longer than a monitor's INTERVAL (10 s) plus its slowest ON_DOWN (90 s).
-stale_after = 120

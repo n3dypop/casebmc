@@ -57,8 +57,13 @@ pub struct Config {
     pub notify: NotifyConfig,
     pub alerts: AlertConfig,
     pub services: ServicesConfig,
-    pub server: ServerConfig,
-    pub host: HostConfig,
+    /// `[server]` and `[host]` belong to other programs that share these
+    /// files (casebmc-server); casebmc keeps them as they are and does not
+    /// use them.
+    #[serde(skip_serializing_if = "toml::Table::is_empty")]
+    pub server: toml::Table,
+    #[serde(skip_serializing_if = "toml::Table::is_empty")]
+    pub host: toml::Table,
     pub disks: DiskConfig,
     pub network: NetworkConfig,
     pub history: HistoryConfig,
@@ -89,8 +94,8 @@ impl Default for Config {
             notify: NotifyConfig::default(),
             alerts: AlertConfig::default(),
             services: ServicesConfig::default(),
-            server: ServerConfig::default(),
-            host: HostConfig::default(),
+            server: toml::Table::new(),
+            host: toml::Table::new(),
             disks: DiskConfig::default(),
             network: NetworkConfig::default(),
             history: HistoryConfig::default(),
@@ -692,58 +697,6 @@ pub struct ServicesConfig {
     pub stale_after: u64,
 }
 
-/// Settings of `casebmc-stack` (the casebmc-server package); casebmcd does
-/// not use them.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct ServerConfig {
-    /// One directory per Compose stack: `<stacks_dir>/<name>/compose.yaml`.
-    pub stacks_dir: String,
-    /// Where the stack monitors write their states (`services.dirs` reads it).
-    pub state_dir: String,
-}
-
-impl Default for ServerConfig {
-    fn default() -> Self {
-        ServerConfig { stacks_dir: "/srv/stacks".into(), state_dir: "/run/casebmc-server".into() }
-    }
-}
-
-/// Upkeep of the host, done by casebmc-server; casebmcd does not use it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct HostConfig {
-    pub upgrade: UpgradeConfig,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-pub struct UpgradeConfig {
-    /// Upgrade the apt packages every day (casebmc-host-upgrade.timer).
-    pub enable: bool,
-}
-
-/// What casebmc-stack reads of the configuration.
-#[derive(Debug, Clone, Default)]
-pub struct ServerSettings {
-    pub server: ServerConfig,
-    pub host: HostConfig,
-    /// Files it could not read (and so did not use).
-    pub skipped: Vec<String>,
-}
-
-impl ServerConfig {
-    pub fn validate(&self) -> Vec<String> {
-        let mut e = Vec::new();
-        for (k, d) in [("server.stacks_dir", &self.stacks_dir), ("server.state_dir", &self.state_dir)] {
-            if !d.starts_with('/') || d.contains('\0') || d.split('/').any(|p| p == "..") {
-                e.push(format!("{}: `{}` must be an absolute path without `..`", k, d));
-            }
-        }
-        e
-    }
-}
-
 impl Default for ServicesConfig {
     fn default() -> Self {
         ServicesConfig { dirs: Vec::new(), interval: 5, stale_after: 60 }
@@ -981,39 +934,6 @@ fn layer_files(paths: &Paths) -> Result<Vec<PathBuf>, String> {
     files.push(paths.config.clone());
     files.extend(site);
     Ok(files)
-}
-
-/// The `[server]` and `[host]` settings (for `casebmc-stack`), from every
-/// layer this process can read: the main file and the runtime state are
-/// readable by root and the casebmc group only, so other users see the
-/// drop-ins alone.
-pub fn load_server(paths: &Paths) -> Result<ServerSettings, String> {
-    let mut files = layer_files(paths)?;
-    files.push(paths.state.clone());
-    let mut merged = Value::Table(Default::default());
-    let mut skipped = Vec::new();
-    for f in files {
-        match std::fs::read_to_string(&f) {
-            Ok(s) => merge(&mut merged, &toml::from_str::<Value>(&s).map_err(|e| format!("{}: {}", f.display(), e))?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => skipped.push(f.display().to_string()),
-            Err(e) => return Err(format!("{}: {}", f.display(), e)),
-        }
-    }
-    let server: ServerConfig = match merged.get("server") {
-        Some(v) => v.clone().try_into().map_err(|e: toml::de::Error| format!("server: {}", e))?,
-        None => ServerConfig::default(),
-    };
-    let host: HostConfig = match merged.get("host") {
-        Some(v) => v.clone().try_into().map_err(|e: toml::de::Error| format!("host: {}", e))?,
-        None => HostConfig::default(),
-    };
-    let errors = server.validate();
-    if errors.is_empty() {
-        Ok(ServerSettings { server, host, skipped })
-    } else {
-        Err(errors.join("; "))
-    }
 }
 
 /// Every leaf key set in a table (`oled.pages`, `rgb.color`), sorted.
@@ -1395,7 +1315,6 @@ pub fn validate(c: &Config) -> Vec<String> {
     if !(0.0..=100.0).contains(&c.alerts.disk_full_percent) {
         e.push("alerts.disk_full_percent must be 0-100".into());
     }
-    e.extend(c.server.validate());
     let sv = &c.services;
     if sv.dirs.len() > 8 {
         e.push("services.dirs: at most 8 directories".into());
@@ -1579,6 +1498,11 @@ mod tests {
         let mut l = Layers::empty();
         set_path(&mut l.state, "rgb.color", parse_value("red")).unwrap();
         assert!(l.build("").is_err());
+        // [server] and [host] belong to casebmc-server: kept, not checked.
+        let mut l = Layers::empty();
+        set_path(&mut l.state, "server.stacks_dir", parse_value("/opt/stacks")).unwrap();
+        set_path(&mut l.state, "host.upgrade.enable", parse_value("true")).unwrap();
+        assert!(l.build("").is_ok());
     }
 
     #[test]

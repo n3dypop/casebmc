@@ -1,1 +1,0 @@
-echo "pre-stop $STACK $CASEBMC_STACK" >> /tmp/casebmc-ci/hooks

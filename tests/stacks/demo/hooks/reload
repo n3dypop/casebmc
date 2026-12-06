@@ -1,1 +1,0 @@
-echo "reload $STACK $CASEBMC_STACK" >> /tmp/casebmc-ci/hooks
