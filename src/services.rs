@@ -19,6 +19,11 @@
 //! temporary file in the same directory, then rename it); names starting with
 //! `.` are skipped. Deleting the file removes the service. Symbolic links and
 //! anything but a regular file are not read (the service shows as `unknown`).
+//!
+//! `values` is an object of what the writer wants custom OLED pages to show
+//! (`services.list.NAME.values.KEY`): keys 1-32 of a-z, 0-9 and `_`, values
+//! numbers, text (at most 64 characters) or true/false; at most 16. Other
+//! entries are passed over. Values are kept only while the report is fresh.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -32,9 +37,12 @@ use std::time::UNIX_EPOCH;
 /// At most this many services (the first by name are kept).
 pub const MAX_SERVICES: usize = 32;
 /// Files larger than this are not read.
-pub const MAX_FILE_BYTES: u64 = 4096;
+pub const MAX_FILE_BYTES: u64 = 8192;
 pub const MAX_LABEL_CHARS: usize = 32;
 pub const MAX_DETAIL_CHARS: usize = 128;
+/// At most this many `values` per service (the first by key are kept).
+pub const MAX_VALUES: usize = 16;
+pub const MAX_VALUE_CHARS: usize = 64;
 /// The longest `stale_after` a file may ask for (a week).
 pub const MAX_STALE_AFTER: u64 = 7 * 86400;
 
@@ -112,6 +120,8 @@ pub struct Service {
     pub since: Option<u64>,
     pub checked: Option<u64>,
     pub file: String,
+    /// The writer's values for custom pages (empty unless fresh).
+    pub values: BTreeMap<String, Value>,
 }
 
 /// Every service, by name, with counts per state.
@@ -170,6 +180,28 @@ fn clean(s: &str, max: usize) -> String {
     s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(max).collect::<String>().trim().to_string()
 }
 
+fn is_value_key(k: &str) -> bool {
+    (1..=32).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// The usable entries of a file's `values`.
+fn values(v: Option<&Value>) -> BTreeMap<String, Value> {
+    let Some(Value::Object(m)) = v else { return BTreeMap::new() };
+    m.iter()
+        .filter(|(k, _)| is_value_key(k))
+        .filter_map(|(k, v)| {
+            let v = match v {
+                Value::Number(n) if n.as_f64().is_some_and(f64::is_finite) => v.clone(),
+                Value::Bool(_) => v.clone(),
+                Value::String(s) => Value::String(s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_VALUE_CHARS).collect()),
+                _ => return None,
+            };
+            Some((k.clone(), v))
+        })
+        .take(MAX_VALUES)
+        .collect()
+}
+
 fn unix(v: Option<&Value>) -> Option<u64> {
     match v? {
         Value::Number(n) => n.as_u64().or_else(|| n.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64)),
@@ -190,6 +222,7 @@ pub fn parse(name: &str, file: &str, data: Result<&[u8], String>, mtime: Option<
         since: None,
         checked: mtime,
         file: file.into(),
+        values: BTreeMap::new(),
     };
     let v: Value = match data.and_then(|d| serde_json::from_slice(d).map_err(|e| format!("not valid JSON ({})", e))) {
         Ok(v @ Value::Object(_)) => v,
@@ -242,6 +275,7 @@ pub fn parse(name: &str, file: &str, data: Result<&[u8], String>, mtime: Option<
         }
     }
     s.state = state;
+    s.values = values(v.get("values"));
     s
 }
 
@@ -400,6 +434,27 @@ mod tests {
     }
 
     #[test]
+    fn values_for_custom_pages() {
+        let s = p(
+            r#"{"state":"up","checked":1000,"values":{"queries":1234,"ratio":12.5,"ip":"100.64.0.1","on":true,
+                "name":"a\nb","Bad":1,"a.b":2,"list":[1],"obj":{"x":1},"none":null}}"#,
+            None,
+            1000,
+        );
+        let keys: Vec<&str> = s.values.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["ip", "name", "on", "queries", "ratio"]);
+        assert_eq!(s.values["queries"], serde_json::json!(1234));
+        assert_eq!(s.values["name"], serde_json::json!("a b"));
+        // Stale or not an object: none.
+        assert!(p(r#"{"state":"up","checked":1000,"values":{"q":1}}"#, None, 1061).values.is_empty());
+        assert!(p(r#"{"state":"up","checked":1000,"values":[1]}"#, None, 1000).values.is_empty());
+        let many: Vec<String> = (0..40).map(|i| format!(r#""k{:02}":"{}""#, i, "x".repeat(100))).collect();
+        let s = p(&format!(r#"{{"state":"up","checked":1000,"values":{{{}}}}}"#, many.join(",")), None, 1000);
+        assert_eq!(s.values.len(), MAX_VALUES);
+        assert_eq!(s.values["k00"].as_str().unwrap().chars().count(), MAX_VALUE_CHARS);
+    }
+
+    #[test]
     fn long_text_is_cut() {
         let long = "x".repeat(500);
         let s = p(&format!(r#"{{"state":"up","checked":1000,"label":"{0}","detail":"{0}"}}"#, long), None, 1000);
@@ -474,6 +529,7 @@ mod tests {
             since: None,
             checked: None,
             file: String::new(),
+            values: BTreeMap::new(),
         };
         let mut t = Tracker::default();
         let mut step = |s: State| t.changes(&Services::from_list(vec![svc(s)])).into_iter().map(|(e, _)| e).collect::<Vec<_>>();

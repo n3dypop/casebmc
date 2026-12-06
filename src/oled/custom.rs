@@ -631,6 +631,26 @@ mod tests {
     }
 
     #[test]
+    fn service_values_are_variables() {
+        let svc = crate::services::parse(
+            "dns",
+            "f",
+            Ok(br#"{"state":"up","checked":10,"values":{"queries":1234,"ip":"100.64.0.1"}}"#),
+            None,
+            10,
+            60,
+        );
+        let services = crate::services::Services::from_list(vec![svc]);
+        let (snap, fan) = (crate::sensors::Snapshot::default(), crate::fan::FanStatus::default());
+        let view = View { snap: &snap, fan: &fan, ups: None, unit: TempUnit::C, show_ipv6: false, hostname: "pi", services: &services };
+        let v = variables(&view, &BTreeMap::new(), false);
+        assert_eq!(v["services.list.dns.values.queries"], json!(1234));
+        assert_eq!(v["services.list.dns.values.ip"], json!("100.64.0.1"));
+        assert_eq!(v["services.list.dns.state"], json!("up"));
+        assert_eq!(fill("{services.list.dns.values.queries} q", &v, TempUnit::C), "1234 q");
+    }
+
+    #[test]
     fn pbm_images() {
         let p1 = parse_pbm(b"P1\n# comment\n3 2\n1 0 1\n010\n").unwrap();
         assert_eq!((p1.w, p1.h), (3, 2));

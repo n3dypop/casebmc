@@ -151,6 +151,22 @@ casebmc config check          # validate the files without the daemon
 sudo systemctl reload casebmcd
 ```
 
+### Keeping the settings on another machine
+
+`site/` in a clone of this repository holds your case's settings outside
+the repository's history: copy `site/casebmc.toml.example` to
+`site/casebmc.toml` and put images for custom pages in `site/oled/` (both
+are ignored by git). Then
+
+```sh
+scripts/site-push mypi        # SSH="ssh -i ~/.ssh/key" for other options
+```
+
+copies them to the Pi: `site/casebmc.toml` becomes
+`/etc/casebmc/casebmc.d/50-site.toml` (checked with `casebmc config check`
+first; nothing changes when it is not valid), `/etc/casebmc/oled/` gets the
+same files as `site/oled/`, and casebmcd re-reads its settings.
+
 Secrets (SMTP and MQTT passwords, the API token, the InfluxDB token) live in
 their own files, mode 0640, owner root, group casebmc, or come from systemd
 credentials (`LoadCredential=`). Members of the casebmc group can read such
@@ -215,8 +231,9 @@ unknown name shows `--`. Formats: `.N` (N decimals), `int`, `pct`, `temp`
 
 `casebmc oled vars [filter]` lists the variables with their values: every
 reading under `system.`, `fan.` and `ups.` (lists by index and by name, such
-as `system.disks.nvme0n1.percent`), plus `hostname`, `time`, `time_s`,
-`date`, `weekday`, `ip`, `temp`, `temp_unit`, `blink`. Scripts can add
+as `system.disks.nvme0n1.percent`), the watched services under `services.`
+(a service's own values as `services.list.NAME.values.KEY`, see below),
+plus `hostname`, `time`, `time_s`, `date`, `weekday`, `ip`, `temp`, `temp_unit`, `blink`. Scripts can add
 `user.NAME` values with `casebmc oled var set NAME VALUE` (kept in memory
 until the daemon restarts). `casebmc oled preview NAME` draws any page as
 text without changing the display; `casebmc config check` reports mistakes.
@@ -247,9 +264,11 @@ and `-`:
 | `label` | name on the OLED (default: the file name; at most 32 characters, Latin-1 shows best) |
 | `detail` | a short explanation (at most 128 characters) |
 | `stale_after` | seconds after `checked` before the service goes stale, for writers that report less often than `services.stale_after` (at most a week) |
+| `values` | an object of what the service wants custom OLED pages to show: keys 1-32 of a-z, 0-9 and `_`, values numbers, text (at most 64 characters) or `true`/`false`, at most 16; each is the variable `services.list.NAME.values.KEY` while the report is fresh |
 
-Other fields are ignored. Write a temporary file in the same directory and
-rename it over the old one, so casebmc never reads half a file; names that
+Files are at most 8 KiB. Other fields are ignored. Write a temporary file
+in the same directory and rename it over the old one, so casebmc never
+reads half a file; names that
 start with `.` are skipped. Delete the file to remove the service. A service
 whose `checked` time is older than `services.stale_after` seconds (60), or
 whose file cannot be read (symbolic links and anything but a regular file
@@ -268,7 +287,8 @@ What casebmc does with them:
   on the `services` page (or only wakes it when the page is not listed). Both
   can be notified (`notify.events`), and are not by default;
 - `services.*` variables for custom pages (`services.up`,
-  `services.problems`, `services.list.NAME.state`, ...), `services` in the
+  `services.problems`, `services.list.NAME.state`,
+  `services.list.NAME.values.KEY`, ...), `services` in the
   status API and `casebmc status`, `casebmc_service_state` and
   `casebmc_services_problems` in `/metrics`, and `service_NAME` in the MQTT
   state.

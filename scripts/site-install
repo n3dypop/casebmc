@@ -1,0 +1,49 @@
+#!/bin/sh
+# site-install: run by site-push on the Pi, as root, with the directory it
+# unpacked: puts the case's settings in place. Not for direct use.
+set -eu
+
+src=${1:?usage: site-install DIR}
+dropin=/etc/casebmc/casebmc.d/50-site.toml
+oled=/etc/casebmc/oled
+
+[ -f "$src/casebmc.toml" ] || { echo "site-install: no casebmc.toml" >&2; exit 1; }
+install -d -m 755 /etc/casebmc/casebmc.d "$oled"
+
+if cmp -s "$src/casebmc.toml" "$dropin"; then
+    echo "$dropin: unchanged"
+else
+    backup=
+    if [ -f "$dropin" ]; then
+        backup=$(mktemp)
+        cp -p "$dropin" "$backup"
+    fi
+    install -m 644 "$src/casebmc.toml" "$dropin.new"
+    mv "$dropin.new" "$dropin"
+    if ! casebmc config check; then
+        if [ -n "$backup" ]; then mv "$backup" "$dropin"; else rm -f "$dropin"; fi
+        echo "site-install: the settings are not valid; nothing changed" >&2
+        exit 1
+    fi
+    [ -z "$backup" ] || rm -f "$backup"
+    echo "$dropin: updated"
+fi
+
+# The images: the same files as site/oled/.
+for f in "$src"/oled/*; do
+    [ -f "$f" ] || continue
+    name=$(basename "$f")
+    if ! cmp -s "$f" "$oled/$name"; then
+        install -m 644 "$f" "$oled/$name"
+        echo "$oled/$name: updated"
+    fi
+done
+for f in "$oled"/*; do
+    [ -f "$f" ] || continue
+    if [ ! -e "$src/oled/$(basename "$f")" ]; then
+        rm -f "$f"
+        echo "$f: removed"
+    fi
+done
+
+casebmc config reload

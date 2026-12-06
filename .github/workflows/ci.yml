@@ -29,7 +29,7 @@ jobs:
       - run: cargo clippy --all-targets --no-default-features -- -D warnings
       - run: cargo test
       - name: Update script
-        run: shellcheck packaging/casebmc-update packaging/debian/* packaging/kernel/zz-casebmc
+        run: shellcheck packaging/casebmc-update packaging/debian/* packaging/kernel/zz-casebmc scripts/site-push scripts/site-install
       - name: Overlays compile
         run: |
           sudo apt-get install -y device-tree-compiler

@@ -415,6 +415,7 @@ mod tests {
             since: None,
             checked: None,
             file: String::new(),
+            values: Default::default(),
         };
         let (snap, fan, _) = sample();
         let mut list = vec![svc("alpha", State::Up), svc("proxy", State::Down), svc("old", State::Stopped)];

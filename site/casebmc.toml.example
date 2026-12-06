@@ -1,0 +1,20 @@
+# Your case's settings, kept on your machine and sent to the Pi with
+#   scripts/site-push <host>
+# Copy this file to site/casebmc.toml (not tracked) and change it. On the Pi
+# it becomes /etc/casebmc/casebmc.d/50-site.toml; images in site/oled/ (not
+# tracked either) go to /etc/casebmc/oled/ for `image` items of custom pages.
+# `casebmc config get <key> --origin` shows which file sets a value.
+
+model = "base"
+
+[fan]
+gpio_pin = 6
+
+[oled]
+pages = ["mix", "services", "performance", "ips", "disk"]
+sleep_timeout = 60
+
+[rgb]
+style = "solid"
+color = "#c8a8ff"
+brightness = 20

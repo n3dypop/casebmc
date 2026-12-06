@@ -1,0 +1,34 @@
+#!/bin/sh
+# site-push: send your case's settings to the Pi.
+#
+#   scripts/site-push HOST
+#
+# site/casebmc.toml becomes /etc/casebmc/casebmc.d/50-site.toml and the files
+# of site/oled/ those of /etc/casebmc/oled/ (files not in site/oled/ are
+# removed there). The settings are checked first (`casebmc config check`);
+# when they are not valid nothing changes. Then casebmcd re-reads them.
+# sudo may ask for a password. SSH (default ssh) is the ssh command:
+#   SSH="ssh -i ~/.ssh/key" scripts/site-push pi.local
+set -eu
+
+die() {
+    echo "site-push: $*" >&2
+    exit 1
+}
+
+[ $# -eq 1 ] || die "usage: site-push HOST"
+HOST=$1
+SSH=${SSH:-ssh}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+[ -f "$ROOT/site/casebmc.toml" ] || die "no site/casebmc.toml (copy site/casebmc.toml.example)"
+
+# shellcheck disable=SC2086 # SSH may hold options
+remote=$($SSH "$HOST" 'mktemp /tmp/casebmc-site.XXXXXX')
+case $remote in
+    /tmp/casebmc-site.*) ;;
+    *) die "unexpected answer from $HOST: $remote" ;;
+esac
+# shellcheck disable=SC2086
+tar -cf - --exclude=.gitkeep -C "$ROOT/site" casebmc.toml oled -C "$ROOT/scripts" site-install | $SSH "$HOST" "cat > '$remote'"
+# shellcheck disable=SC2086
+$SSH -t "$HOST" "sudo sh -c 'd=\$(mktemp -d) && tar -xf $remote -C \"\$d\" && sh \"\$d/site-install\" \"\$d\"; s=\$?; rm -rf \"\$d\"; exit \$s'; s=\$?; rm -f '$remote'; exit \$s"

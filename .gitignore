@@ -1,2 +1,7 @@
 /target
 *.dtbo
+
+# Your case's settings (README: Keeping the settings on another machine): only the example is tracked.
+/site/casebmc.toml
+/site/oled/*
+!/site/oled/.gitkeep
