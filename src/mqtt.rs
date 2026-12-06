@@ -213,6 +213,13 @@ fn state_json(sh: &Shared) -> serde_json::Value {
     for d in snap.disks.iter().filter(|d| d.mounted) {
         v[format!("disk_{}_percent", d.name)] = json!((d.percent * 10.0).round() / 10.0);
     }
+    let services = sh.services.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if !services.list.is_empty() {
+        v["services_problems"] = json!(services.problems);
+        for s in &services.list {
+            v[format!("service_{}", s.name)] = json!(s.state.name());
+        }
+    }
     v
 }
 

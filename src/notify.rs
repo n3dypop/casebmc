@@ -36,6 +36,8 @@ pub fn describe(event: &str) -> &'static str {
         "temperature_critical" => "The CPU temperature is critical.",
         "undervoltage" => "The Raspberry Pi reports undervoltage. Check the power supply.",
         "disk_full" => "A filesystem is almost full.",
+        "service_down" => "A watched service is down, or its state is unknown.",
+        "service_up" => "A watched service is up again.",
         "daemon_started" => "casebmcd started.",
         "test" => "This is a test message from casebmc.",
         _ => "Event.",

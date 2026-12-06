@@ -25,6 +25,8 @@ pub const EVENTS: &[&str] = &[
     "temperature_critical",
     "undervoltage",
     "disk_full",
+    "service_down",
+    "service_up",
 ];
 
 pub fn is_known_event(name: &str) -> bool {
@@ -44,6 +46,8 @@ pub enum Action {
     OledShowShutdown,
     OledOff,
     OledToggle,
+    /// Wake and show the `services` page (only wake when it is not in `oled.pages`).
+    OledShowServices,
     RgbToggle,
     /// Orderly shutdown, respecting inhibitors if configured.
     Shutdown,
@@ -62,6 +66,7 @@ impl Action {
         "oled_show_shutdown",
         "oled_off",
         "oled_toggle",
+        "oled_show_services",
         "rgb_toggle",
         "shutdown",
         "shutdown_critical",
@@ -79,6 +84,7 @@ impl Action {
             "oled_show_shutdown" | "oled_show_shutdown_screen" => Action::OledShowShutdown,
             "oled_off" | "oled_clear_screen" => Action::OledOff,
             "oled_toggle" => Action::OledToggle,
+            "oled_show_services" => Action::OledShowServices,
             "rgb_toggle" => Action::RgbToggle,
             "shutdown" => Action::Shutdown,
             "shutdown_critical" => Action::ShutdownCritical,

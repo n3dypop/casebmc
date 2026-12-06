@@ -447,6 +447,15 @@ fn status_text(v: &Value) -> String {
             u["runtime_secs"].as_u64().map(|r| format!(", about {} min left", r / 60)).unwrap_or_default()
         );
     }
+    for s in v["services"]["list"].as_array().into_iter().flatten() {
+        let why = s["error"].as_str().or(s["detail"].as_str()).unwrap_or("");
+        o += &format!(
+            "Service  {:<16} {}{}\n",
+            s["name"].as_str().unwrap_or(""),
+            s["state"].as_str().unwrap_or("?").to_uppercase(),
+            if why.is_empty() { String::new() } else { format!("  {}", why) }
+        );
+    }
     let ol = &v["oled"];
     if ol["present"].as_bool() == Some(true) {
         o += &format!(

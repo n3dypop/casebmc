@@ -2,6 +2,7 @@
 
 use crate::fan::FanStatus;
 use crate::sensors::Snapshot;
+use crate::services::Services;
 use crate::ups::UpsStatus;
 use std::fmt::Write;
 
@@ -30,7 +31,7 @@ fn label(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 
-pub fn render(model: &str, s: &Snapshot, fan: &FanStatus, ups: Option<&UpsStatus>) -> String {
+pub fn render(model: &str, s: &Snapshot, fan: &FanStatus, ups: Option<&UpsStatus>, services: &Services) -> String {
     let mut o = Out(String::with_capacity(4096));
     o.help("info", "gauge", "casebmc version and detected model.");
     o.val("info", &format!("version=\"{}\",model=\"{}\"", crate::VERSION, label(model)), 1.0);
@@ -138,6 +139,13 @@ pub fn render(model: &str, s: &Snapshot, fan: &FanStatus, ups: Option<&UpsStatus
             o.gauge("ups_runtime_seconds", "Estimated time until the shutdown threshold.", r as f64);
         }
     }
+    if !services.list.is_empty() {
+        o.gauge("services_problems", "Watched services that are down or unknown.", services.problems as f64);
+        o.help("service_state", "gauge", "Current state of each watched service (1 for the state it is in).");
+        for v in &services.list {
+            o.val("service_state", &format!("service=\"{}\",state=\"{}\"", label(&v.name), v.state.name()), 1.0);
+        }
+    }
     o.0
 }
 
@@ -148,7 +156,9 @@ mod tests {
     #[test]
     fn exposition_shape() {
         let s = Snapshot { cpu_temperature: Some(50.0), ..Default::default() };
-        let text = render("base", &s, &FanStatus::default(), Some(&UpsStatus { percent: 80, ..Default::default() }));
+        let svc = crate::services::scan(&[], 0, 60).0;
+        let text = render("base", &s, &FanStatus::default(), Some(&UpsStatus { percent: 80, ..Default::default() }), &svc);
+        assert!(!text.contains("service"));
         assert!(text.contains("casebmc_info{version="));
         assert!(text.contains("casebmc_cpu_temperature_celsius 50"));
         assert!(text.contains("casebmc_ups_battery_percent 80"));

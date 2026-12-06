@@ -269,7 +269,7 @@ fn local_time() -> LocalTime {
 /// `casebmc oled var set`.
 pub fn variables(v: &View, user: &BTreeMap<String, String>, blink: bool) -> Vars {
     let mut out = Vars::new();
-    let tree = json!({ "system": v.snap, "fan": v.fan, "ups": v.ups });
+    let tree = json!({ "system": v.snap, "fan": v.fan, "ups": v.ups, "services": v.services });
     if let Value::Object(m) = &tree {
         for (k, v) in m {
             flatten(k, v, &mut out);
@@ -661,7 +661,8 @@ mod tests {
         }
         let snap = crate::sensors::Snapshot { cpu_percent: 50.0, ..Default::default() };
         let fan = crate::fan::FanStatus::default();
-        let v = View { snap: &snap, fan: &fan, ups: None, unit: TempUnit::C, show_ipv6: false, hostname: "pi" };
+        let v =
+            View { snap: &snap, fan: &fan, ups: None, unit: TempUnit::C, show_ipv6: false, hostname: "pi", services: &Default::default() };
         let custom = BTreeMap::from([("home".to_string(), page)]);
         let user = BTreeMap::new();
         let mut images = Images::new(PathBuf::from("/nonexistent"));

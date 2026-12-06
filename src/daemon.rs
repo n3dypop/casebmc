@@ -18,6 +18,7 @@ use crate::oled::custom::{self, Images};
 use crate::oled::{pages, Frame, Ssd1306, Ui, UiCmd};
 use crate::rgb::{self, I2cRgb, Rgb, Ws2812};
 use crate::sensors::{Collector, Snapshot};
+use crate::services::{self, Services};
 use crate::ups::{self, Backend, Monitor, PowerTest, UpsStatus};
 use crate::util::{sleep_unless, unix_secs};
 use serde::Serialize;
@@ -76,6 +77,8 @@ pub struct Shared {
     pub stop: AtomicBool,
     pub started: Instant,
     pub snap: RwLock<Arc<Snapshot>>,
+    /// Service states read from `services.dirs`.
+    pub services: RwLock<Arc<Services>>,
     pub fan: RwLock<FanStatus>,
     /// Unix time of the last fan loop pass (the watchdog follows it).
     pub fan_heartbeat: AtomicU64,
@@ -135,6 +138,7 @@ impl Shared {
             stop: AtomicBool::new(false),
             started: Instant::now(),
             snap: RwLock::new(Arc::new(Snapshot::default())),
+            services: RwLock::new(Arc::new(Services::default())),
             fan: RwLock::new(FanStatus::default()),
             fan_heartbeat: AtomicU64::new(unix_secs()),
             ups: RwLock::new(None),
@@ -249,6 +253,7 @@ impl Shared {
             "ups_backend": *self.ups_backend.read().unwrap_or_else(|e| e.into_inner()),
             "power_test": test,
             "oled": oled,
+            "services": &*self.services.read().unwrap_or_else(|e| e.into_inner()).clone(),
             "rgb": {
                 "enabled": cfg.rgb.enable && self.rgb_on.load(Ordering::Relaxed),
                 "style": cfg.rgb.style,
@@ -267,6 +272,7 @@ impl Shared {
         let snap = self.snap.read().unwrap_or_else(|e| e.into_inner()).clone();
         let fan = self.fan.read().unwrap_or_else(|e| e.into_inner()).clone();
         let ups = self.ups.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let services = self.services.read().unwrap_or_else(|e| e.into_inner()).clone();
         let user = self.oled_vars.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let v = pages::View {
             snap: &snap,
@@ -275,6 +281,7 @@ impl Shared {
             unit: cfg.temperature_unit,
             show_ipv6: cfg.oled.show_ipv6,
             hostname: host,
+            services: &services,
         };
         let mut extra = custom::Extra { custom: &cfg.oled.custom, user: &user, images };
         custom::draw_page(f, page, &v, scroll, blink, &mut extra);
@@ -287,6 +294,7 @@ impl Shared {
         let fan = self.fan.read().unwrap_or_else(|e| e.into_inner()).clone();
         let ups = self.ups.read().unwrap_or_else(|e| e.into_inner()).clone();
         let user = self.oled_vars.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let services = self.services.read().unwrap_or_else(|e| e.into_inner()).clone();
         let host = crate::util::hostname();
         let v = pages::View {
             snap: &snap,
@@ -295,6 +303,7 @@ impl Shared {
             unit: cfg.temperature_unit,
             show_ipv6: cfg.oled.show_ipv6,
             hostname: &host,
+            services: &services,
         };
         custom::variables(&v, &user, true).iter().map(|(k, v)| (k.clone(), custom::plain(v))).collect()
     }
@@ -614,6 +623,32 @@ fn sensor_thread(sh: Arc<Shared>) -> impl FnMut() + Send {
             }
             *sh.snap.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(snap);
             sleep_unless(&sh.stop, Duration::from_secs_f64(cfg.data_interval));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Services written by other programs
+
+fn services_thread(sh: Arc<Shared>) -> impl FnMut() + Send {
+    move || {
+        let mut tracker = services::Tracker::default();
+        let mut logged: HashSet<String> = HashSet::new();
+        while !sh.stopping() {
+            let cfg = sh.cfg();
+            let sc = &cfg.services;
+            let (found, notes) = services::scan(&sc.dirs, unix_secs(), sc.stale_after);
+            // Each note once while it lasts.
+            let now: HashSet<String> = notes.into_iter().collect();
+            for n in now.difference(&logged) {
+                log::warn!("{}", n);
+            }
+            logged = now;
+            for (event, detail) in tracker.changes(&found) {
+                sh.emit(event, detail);
+            }
+            *sh.services.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(found);
+            sleep_unless(&sh.stop, Duration::from_secs(sc.interval.max(1)));
         }
     }
 }
@@ -1331,6 +1366,10 @@ fn run_action(sh: &Arc<Shared>, a: Action, why: &str, notified: Option<Receiver<
         Action::OledShowShutdown => sh.ui(UiCmd::ShowShutdown),
         Action::OledOff => sh.ui(UiCmd::Off),
         Action::OledToggle => sh.ui(UiCmd::Toggle),
+        Action::OledShowServices => match visible_pages(&sh.cfg(), sh.model).iter().position(|p| p == "services") {
+            Some(i) => sh.ui(UiCmd::Goto(i)),
+            None => sh.ui(UiCmd::Wake),
+        },
         Action::RgbToggle => {
             sh.rgb_on.fetch_xor(true, Ordering::Relaxed);
         }
@@ -1654,6 +1693,7 @@ pub fn run(opts: Options) -> Result<(), String> {
     };
     let mut threads = vec![
         spawn("sensors", &sh, sensor_thread(sh.clone())),
+        spawn("services", &sh, services_thread(sh.clone())),
         spawn("oled", &sh, oled_thread(sh.clone(), rx.ui)),
         spawn("rgb", &sh, rgb_thread(sh.clone())),
         spawn("power-key", &sh, power_key_thread(sh.clone())),

@@ -63,6 +63,7 @@ pub static MODELS: &[Model] = &[
             "[rgb]\nled_count = 4\n",
             r#"
 [events]
+"service_down" = "oled_show_services"
 "button.click" = "oled_wake_next"
 "button.double_click" = "oled_prev"
 "button.long_press" = "oled_show_shutdown"
@@ -93,6 +94,7 @@ pub static MODELS: &[Model] = &[
             "[rgb]\nled_count = 4\n",
             r#"
 [events]
+"service_down" = "oled_show_services"
 "button.click" = "oled_wake_next"
 "button.double_click" = "oled_prev"
 "button.long_press" = "oled_show_shutdown"
@@ -141,6 +143,7 @@ pub static MODELS: &[Model] = &[
             "[rgb]\nenable = false\n",
             r#"
 [events]
+"service_down" = "oled_show_services"
 "button.click" = "oled_wake_next"
 "button.double_click" = "oled_prev"
 "button.long_press" = "oled_show_shutdown"
@@ -170,6 +173,7 @@ pub static MODELS: &[Model] = &[
             "[rgb]\nled_count = 23\n",
             r#"
 [events]
+"service_down" = "oled_show_services"
 "button.click" = "oled_wake_next"
 "button.double_click" = "oled_prev"
 "button.long_press" = "oled_show_shutdown"
@@ -204,6 +208,7 @@ pub static MODELS: &[Model] = &[
             "[oled]\nenable = false\n[rgb]\nenable = false\n",
             r#"
 [events]
+"service_down" = "oled_show_services"
 "button.click" = "none"
 "button.double_click" = "none"
 "button.long_press" = "none"
@@ -236,6 +241,7 @@ pub static MODELS: &[Model] = &[
             "position = [17, 16, 15, 14, 7, 6, 5, 4, 13, 12, 11, 10, 9, 8, 3, 2, 1, 0]\n",
             r#"
 [events]
+"service_down" = "oled_show_services"
 "button.click" = "oled_wake_next"
 "button.double_click" = "oled_prev"
 "button.long_press" = "oled_show_shutdown"

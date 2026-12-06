@@ -147,7 +147,8 @@ with `casebmc config set` or the HTTP API.
 
 ### Events and actions
 
-Button gestures, the vibration sensor, UPS conditions and alerts are events;
+Button gestures, the vibration sensor, UPS conditions, alerts and watched
+services are events;
 `[events]` maps them to actions:
 
 ```toml
@@ -160,8 +161,8 @@ Button gestures, the vibration sensor, UPS conditions and alerts are events;
 ```
 
 Actions: `none`, `oled_wake`, `oled_wake_next`, `oled_next`, `oled_prev`,
-`oled_show_shutdown`, `oled_off`, `oled_toggle`, `rgb_toggle`, `shutdown`,
-`shutdown_critical`, `reboot`. `casebmc action <name>` runs one by hand.
+`oled_show_shutdown`, `oled_off`, `oled_toggle`, `oled_show_services`,
+`rgb_toggle`, `shutdown`, `shutdown_critical`, `reboot`. `casebmc action <name>` runs one by hand.
 
 ### Custom OLED pages
 
@@ -206,11 +207,61 @@ as `system.disks.nvme0n1.percent`), plus `hostname`, `time`, `time_s`,
 until the daemon restarts). `casebmc oled preview NAME` draws any page as
 text without changing the display; `casebmc config check` reports mistakes.
 
+### Services watched by other programs
+
+casebmc can show the state of services that other programs watch, such as
+containers or system units: a health checker writes one small JSON file per
+service, and casebmc reads them. casebmc never checks a service itself.
+
+```sh
+casebmc config set services.dirs '["/run/my-monitor"]'
+casebmc config set oled.pages '["mix", "services", "disk"]'
+```
+
+Each file is `<dir>/<name>.json`, where the name is 1-32 of a-z, 0-9, `_`
+and `-`:
+
+```json
+{ "state": "up", "checked": 1767225600, "since": 1767220000, "label": "dns", "detail": "2 containers running" }
+```
+
+| Field | |
+|---|---|
+| `state` | required: `up`, `down`, `starting`, `stopping`, or `stopped` (stopped on purpose: no alarm, never stale) |
+| `checked` | Unix time of the last check (default: the file's modification time) |
+| `since` | Unix time the state began |
+| `label` | name on the OLED (default: the file name; at most 32 characters, Latin-1 shows best) |
+| `detail` | a short explanation (at most 128 characters) |
+
+Other fields are ignored. Write a temporary file in the same directory and
+rename it over the old one, so casebmc never reads half a file; names that
+start with `.` are skipped. Delete the file to remove the service. A service
+whose `checked` time is older than `services.stale_after` seconds (60), or
+whose file cannot be read or has no valid `state`, shows as `unknown`.
+Directories are read every `services.interval` seconds (5), and must be
+readable by the `casebmc` user. At most 32 services are shown.
+
+What casebmc does with them:
+
+- the `services` OLED page: `x/y UP` (`stopped` ones not counted), then one
+  row per service, problems (down, unknown) first and drawn inverted; with
+  more than five, the screens turn every `oled.scroll_interval` seconds;
+- the events `service_down` (a service became down or unknown, also when
+  first seen so) and `service_up` (one of those is up again). The model
+  defaults map `service_down` to `oled_show_services`, which wakes the display
+  on the `services` page (or only wakes it when the page is not listed). Both
+  can be notified (`notify.events`), and are not by default;
+- `services.*` variables for custom pages (`services.up`,
+  `services.problems`, `services.list.NAME.state`, ...), `services` in the
+  status API and `casebmc status`, `casebmc_service_state` and
+  `casebmc_services_problems` in `/metrics`, and `service_NAME` in the MQTT
+  state.
+
 ## Command line
 
 | Command | Does |
 |---|---|
-| `casebmc status` | readings, fan, UPS, display |
+| `casebmc status` | readings, fan, UPS, display, watched services |
 | `casebmc events` / `casebmc history --csv` | recent events / in-memory history |
 | `casebmc log [-f] [-l warn] [-g fan]` | casebmcd's log from the journal |
 | `casebmc oled show` / `oled preview PAGE` | the current display / any page as text |

@@ -34,6 +34,8 @@
 #enable = true
 #rotation = 0                # 0 or 180
 #pages = ["mix", "performance", "ips", "disk", "clock"]
+# Built-in pages: mix, performance, ips, disk, battery, input, rpi_power,
+# clock, system, services.
 #sleep_timeout = 10          # seconds, 0 = never
 #page_interval = 0           # change page automatically, 0 = never
 # Move the picture by a pixel every this many seconds, against burn-in
@@ -46,6 +48,13 @@
 #  { kind = "bar", x = 0, y = 20, w = 128, h = 10, value = "system.cpu_percent" },
 #  { kind = "text", x = 0, y = 36, text = "CPU {system.cpu_percent:int}%  {temp:temp}" },
 #]
+
+# Services watched by other programs: each writes `<name>.json` into one of
+# these directories (see the README). Add "services" to oled.pages to see them.
+#[services]
+#dirs = []                   # e.g. ["/run/stack-monitor"]; empty = off
+#interval = 5                # seconds between reads
+#stale_after = 60            # no newer report for this long: unknown (0 = never)
 
 #[rgb]
 #enable = true

@@ -32,6 +32,7 @@ pub mod power;
 pub mod purge;
 pub mod rgb;
 pub mod sensors;
+pub mod services;
 pub mod ups;
 pub mod util;
 

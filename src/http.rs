@@ -152,8 +152,9 @@ fn handle(sh: &Shared, mut req: HttpRequest) {
             }
             let snap = sh.snap.read().unwrap_or_else(|e| e.into_inner()).clone();
             let fan = sh.fan.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let services = sh.services.read().unwrap_or_else(|e| e.into_inner()).clone();
             let ups = sh.ups.read().unwrap_or_else(|e| e.into_inner()).clone();
-            let text = crate::metrics::render(sh.model.id, &snap, &fan, ups.as_ref());
+            let text = crate::metrics::render(sh.model.id, &snap, &fan, ups.as_ref(), &services);
             reply(req, 200, "text/plain; version=0.0.4", text.into_bytes());
         }
         Route::Page if cfg.http.status_page => reply(req, 200, "text/html; charset=utf-8", PAGE.as_bytes().to_vec()),

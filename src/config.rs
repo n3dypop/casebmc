@@ -45,6 +45,7 @@ pub struct Config {
     pub power: PowerConfig,
     pub notify: NotifyConfig,
     pub alerts: AlertConfig,
+    pub services: ServicesConfig,
     pub disks: DiskConfig,
     pub network: NetworkConfig,
     pub history: HistoryConfig,
@@ -74,6 +75,7 @@ impl Default for Config {
             power: PowerConfig::default(),
             notify: NotifyConfig::default(),
             alerts: AlertConfig::default(),
+            services: ServicesConfig::default(),
             disks: DiskConfig::default(),
             network: NetworkConfig::default(),
             history: HistoryConfig::default(),
@@ -227,7 +229,7 @@ impl Default for FanConfig {
     }
 }
 
-pub const OLED_PAGES: &[&str] = &["mix", "performance", "ips", "disk", "battery", "input", "rpi_power", "clock", "system"];
+pub const OLED_PAGES: &[&str] = &["mix", "performance", "ips", "disk", "battery", "input", "rpi_power", "clock", "system", "services"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -612,6 +614,8 @@ pub const NOTIFY_EVENTS: &[&str] = &[
     "temperature_critical",
     "undervoltage",
     "disk_full",
+    "service_down",
+    "service_up",
     "daemon_started",
 ];
 
@@ -657,6 +661,25 @@ pub struct AlertConfig {
 impl Default for AlertConfig {
     fn default() -> Self {
         AlertConfig { temperature_critical: 85.0, disk_full_percent: 95.0 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServicesConfig {
+    /// Directories other programs write service states to (one `<name>.json`
+    /// each, see `services.rs`); empty turns the feature off.
+    pub dirs: Vec<String>,
+    /// Seconds between reads of the directories.
+    pub interval: u64,
+    /// A service whose `checked` time is older than this many seconds shows
+    /// as `unknown`; 0 never.
+    pub stale_after: u64,
+}
+
+impl Default for ServicesConfig {
+    fn default() -> Self {
+        ServicesConfig { dirs: Vec::new(), interval: 5, stale_after: 60 }
     }
 }
 
@@ -1134,6 +1157,21 @@ pub fn validate(c: &Config) -> Vec<String> {
     }
     if !(0.0..=100.0).contains(&c.alerts.disk_full_percent) {
         e.push("alerts.disk_full_percent must be 0-100".into());
+    }
+    let sv = &c.services;
+    if sv.dirs.len() > 8 {
+        e.push("services.dirs: at most 8 directories".into());
+    }
+    for d in &sv.dirs {
+        if !d.starts_with('/') || d.contains('\0') || d.split('/').any(|p| p == "..") {
+            e.push(format!("services.dirs: `{}` must be an absolute path without `..`", d));
+        }
+    }
+    if !(1..=3600).contains(&sv.interval) {
+        e.push("services.interval must be 1-3600".into());
+    }
+    if sv.stale_after != 0 && !(sv.interval..=604_800).contains(&sv.stale_after) {
+        e.push("services.stale_after must be 0 or between services.interval and 604800".into());
     }
     if c.disks.interval == 0 {
         e.push("disks.interval must be at least 1".into());

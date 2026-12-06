@@ -221,6 +221,8 @@ pub enum UiCmd {
     CancelShutdown,
     Off,
     Toggle,
+    /// Wake and show the page at this index (of the visible pages).
+    Goto(usize),
     /// Draw again without counting as input (settings changed, stopping).
     Refresh,
 }
@@ -285,6 +287,13 @@ impl Ui {
             }
             UiCmd::Off => self.awake = false,
             UiCmd::Toggle => self.awake = !self.awake,
+            UiCmd::Goto(i) => {
+                if i < n {
+                    self.page = i;
+                    self.page_shown_at = now;
+                }
+                self.awake = true;
+            }
             UiCmd::Refresh => {}
         }
         self.last_input = now;
@@ -357,6 +366,11 @@ mod tests {
         assert_eq!(ui.page, 2);
         ui.handle(UiCmd::Off, 3);
         assert!(!ui.awake);
+        ui.handle(UiCmd::Goto(1), 3);
+        assert!(ui.awake);
+        assert_eq!(ui.page, 1);
+        ui.handle(UiCmd::Goto(7), 3);
+        assert_eq!(ui.page, 1, "an index past the pages only wakes");
     }
 
     #[test]

@@ -5,6 +5,7 @@ use super::Frame;
 use crate::config::TempUnit;
 use crate::fan::FanStatus;
 use crate::sensors::Snapshot;
+use crate::services::Services;
 use crate::ups::UpsStatus;
 use crate::util::format_bytes;
 use embedded_graphics::mono_font::iso_8859_1::{FONT_10X20, FONT_6X10, FONT_7X13_BOLD};
@@ -21,6 +22,7 @@ pub struct View<'a> {
     pub unit: TempUnit,
     pub show_ipv6: bool,
     pub hostname: &'a str,
+    pub services: &'a Services,
 }
 
 pub(crate) fn text(f: &mut Frame, s: &str, x: i32, y: i32, font: &MonoFont, align: Alignment) {
@@ -273,6 +275,45 @@ pub fn system(f: &mut Frame, v: &View) {
     small(f, &format!("procs {}  {}", s.processes, warn), 0, 50);
 }
 
+/// Rows of services per screen (below the header line).
+pub const SERVICE_ROWS: usize = 5;
+/// Characters of a service label that fit beside the state.
+const SERVICE_LABEL_CHARS: usize = 16;
+
+/// Watched services: problems first, drawn inverted; `scroll` turns the
+/// screens when there are more than [`SERVICE_ROWS`].
+pub fn services(f: &mut Frame, v: &View, scroll: usize) {
+    let s = v.services;
+    if s.list.is_empty() {
+        text(f, "NO SERVICES", 64, 26, &FONT_7X13_BOLD, Alignment::Center);
+        return;
+    }
+    let list = s.display_order();
+    let screens = list.len().div_ceil(SERVICE_ROWS);
+    let screen = scroll % screens;
+    let head = if screens > 1 { format!("SERVICES {}/{}", screen + 1, screens) } else { "SERVICES".into() };
+    small(f, &head, 0, 0);
+    small_right(f, &format!("{}/{} UP", s.up, s.watched()), 0);
+    hline(f, 11);
+    for (i, svc) in list.iter().skip(screen * SERVICE_ROWS).take(SERVICE_ROWS).enumerate() {
+        let y = 13 + i as i32 * 10;
+        let label: String = svc.label.chars().take(SERVICE_LABEL_CHARS).collect();
+        small(f, &label, 0, y);
+        let word = svc.state.short();
+        if svc.state.is_problem() {
+            let w = word.len() as u32 * 6 + 3;
+            let _ = Rectangle::new(Point::new(128 - w as i32, y), Size::new(w, 10))
+                .into_styled(PrimitiveStyle::with_fill(BinaryColor::On))
+                .draw(f);
+            let style = MonoTextStyle::new(&FONT_6X10, BinaryColor::Off);
+            let ts = TextStyleBuilder::new().alignment(Alignment::Right).baseline(Baseline::Top).build();
+            let _ = Text::with_text_style(word, Point::new(126, y), style, ts).draw(f);
+        } else {
+            small_right(f, word, y);
+        }
+    }
+}
+
 pub fn power_off(f: &mut Frame) {
     text(f, "POWER OFF", 64, 22, &FONT_10X20, Alignment::Center);
 }
@@ -294,6 +335,7 @@ pub fn render(f: &mut Frame, page: &str, v: &View, scroll: usize, blink: bool) {
         "rpi_power" => rpi_power(f, v),
         "clock" => clock(f, v),
         "system" => system(f, v),
+        "services" => services(f, v, scroll),
         _ => message(f, "unknown page"),
     }
 }
@@ -344,12 +386,59 @@ mod tests {
     #[test]
     fn every_page_draws_something() {
         let (snap, fan, ups) = sample();
-        let v = View { snap: &snap, fan: &fan, ups: Some(&ups), unit: TempUnit::C, show_ipv6: false, hostname: "pi" };
+        let v = View {
+            snap: &snap,
+            fan: &fan,
+            ups: Some(&ups),
+            unit: TempUnit::C,
+            show_ipv6: false,
+            hostname: "pi",
+            services: &Default::default(),
+        };
         for p in crate::config::OLED_PAGES {
             let mut f = Frame::default();
             render(&mut f, p, &v, 0, true);
             assert!(f.0.iter().any(|&b| b != 0), "page {} is empty", p);
         }
+    }
+
+    #[test]
+    fn services_page() {
+        use crate::services::{Service, Services, State};
+        let svc = |name: &str, state| Service {
+            name: name.into(),
+            label: name.into(),
+            state,
+            reported: None,
+            detail: String::new(),
+            error: None,
+            since: None,
+            checked: None,
+            file: String::new(),
+        };
+        let (snap, fan, _) = sample();
+        let mut list = vec![svc("alpha", State::Up), svc("proxy", State::Down), svc("old", State::Stopped)];
+        let services = Services::from_list(list.clone());
+        let v = View { snap: &snap, fan: &fan, ups: None, unit: TempUnit::C, show_ipv6: false, hostname: "pi", services: &services };
+        let mut f = Frame::default();
+        render(&mut f, "services", &v, 0, true);
+        let ascii = f.to_ascii();
+        let rows: Vec<&str> = ascii.lines().collect();
+        // The header line, and the problem row (first) drawn inverted at the right edge.
+        assert!(rows[11].chars().all(|c| c == '#'));
+        assert!(f.get(127, 13) && f.get(127, 22));
+        assert!(!f.get(127, 23 + 2), "the second row (alpha, up) is not inverted");
+        // More than five: screens turn with `scroll`.
+        for i in 0..6 {
+            list.push(svc(&format!("s{}", i), State::Up));
+        }
+        let services = Services::from_list(list);
+        let v = View { services: &services, ..v };
+        let mut a = Frame::default();
+        let mut b = Frame::default();
+        render(&mut a, "services", &v, 0, true);
+        render(&mut b, "services", &v, 1, true);
+        assert!(a != b);
     }
 
     #[test]

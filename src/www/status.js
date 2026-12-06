@@ -45,6 +45,11 @@ async function tick() {
       cards.push(card('Input', u.input_present ? v(u.input_mv) : 'unplugged', u.input_present ? (u.input_ma / 1000).toFixed(2) + ' A · ' + ((u.input_mv * u.input_ma) / 1e6).toFixed(1) + ' W' : '', !u.input_present));
       cards.push(card('Pi power', v(u.output_mv), (u.output_ma / 1000).toFixed(2) + ' A · ' + ((u.output_mv * u.output_ma) / 1e6).toFixed(1) + ' W'));
     }
+    const sv = d.services;
+    if (sv && sv.total) {
+      const lines = sv.list.map((x) => x.name + '  ' + x.state + (x.error || x.detail ? '  ' + (x.error || x.detail) : ''));
+      cards.push(card('Services', sv.up + ' / ' + (sv.total - sv.stopped) + ' up', lines.join('\n'), sv.problems > 0));
+    }
     if (s.throttle && (s.throttle.undervoltage || s.throttle.throttled)) cards.push(card('Power', 'throttled', s.throttle.undervoltage ? 'undervoltage' : '', true));
     $('cards').replaceChildren(...cards);
   } catch (e) {
