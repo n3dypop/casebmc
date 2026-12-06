@@ -128,6 +128,25 @@ pub fn run(paths: &Paths, socket: Option<&str>) -> Vec<Check> {
         ),
         if requested == "auto" { Some("set `model = \"...\"` in /etc/casebmc/casebmc.toml if the guess is wrong") } else { None },
     ));
+    let dropins = layers.dropin_names(paths);
+    let runtime = crate::config::leaf_keys(&layers.state);
+    let mut parts = Vec::new();
+    if !dropins.is_empty() {
+        parts.push(format!("drop-ins: {}", dropins.join(", ")));
+    }
+    if !runtime.is_empty() {
+        parts.push(format!("{} runtime value(s) in {}: {}", runtime.len(), paths.state.display(), runtime.join(", ")));
+    }
+    out.push(if parts.is_empty() {
+        c("config layers", Level::Ok, "the config file only", None)
+    } else {
+        c(
+            "config layers",
+            Level::Info,
+            parts.join("; "),
+            (!runtime.is_empty()).then_some("runtime values override the files; `casebmc config get KEY --origin` shows where a value comes from, `casebmc config unset KEY` drops one"),
+        )
+    });
     let cfg = match layers.build(model.defaults) {
         Ok(cfg) => {
             out.push(c("settings", Level::Ok, "valid", None));

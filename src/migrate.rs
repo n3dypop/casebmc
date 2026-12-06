@@ -211,7 +211,7 @@ mod tests {
         assert_eq!(parsed["oled"]["rotation"].as_integer(), Some(0));
         assert_eq!(parsed["notify"]["email"]["security"].as_str(), Some("starttls"));
         // The result must be a valid casebmc config.
-        let layers = crate::config::Layers { file: T::Table(parsed), state: T::Table(Default::default()) };
+        let layers = crate::config::Layers::from_file(T::Table(parsed));
         layers.build(crate::model::find("max").unwrap().defaults).unwrap();
     }
 }

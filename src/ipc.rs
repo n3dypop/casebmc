@@ -13,6 +13,9 @@ pub enum Request {
     Status,
     ConfigGet {
         key: Option<String>,
+        /// Also say which layers set the key.
+        #[serde(default)]
+        origin: bool,
     },
     ConfigSet {
         key: String,

@@ -313,11 +313,17 @@ impl Shared {
         match req {
             Request::Ping => Response::ok("pong"),
             Request::Status => Response::ok(self.status()),
-            Request::ConfigGet { key } => {
+            Request::ConfigGet { key, origin } => {
                 let v = config::redacted_json(&self.cfg());
                 match key {
                     None => Response::ok(v),
                     Some(k) => match v.pointer(&format!("/{}", k.replace('.', "/"))) {
+                        Some(x) if origin => {
+                            let layers = self.layers.lock().unwrap_or_else(|e| e.into_inner());
+                            let state = self.paths.state.display().to_string();
+                            let set_in = layers.origins(&k, self.model.id, self.model.defaults, &state);
+                            Response::ok(serde_json::json!({ "value": x, "set_in": set_in }))
+                        }
                         Some(x) => Response::ok(x.clone()),
                         None => Response::err(format!("no setting `{}`", k)),
                     },

@@ -28,7 +28,7 @@ struct Args {
 fn main() {
     let a = Args::parse();
     let opts = casebmc::daemon::Options {
-        paths: casebmc::config::Paths { config: a.config, state: a.state },
+        paths: casebmc::config::Paths { config: a.config, state: a.state, ..Default::default() },
         simulate: a.simulate,
         model: a.model,
         socket: a.socket,

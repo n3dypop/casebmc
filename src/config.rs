@@ -1,11 +1,21 @@
 //! Configuration.
 //!
-//! The effective configuration is built from four layers, later ones winning:
-//! built-in defaults, the defaults of the case model, the administrator's file
-//! (`/etc/casebmc/casebmc.toml`, never written by casebmc) and the runtime
-//! state (`/var/lib/casebmc/state.toml`), which holds only the keys changed at
-//! run time with `casebmc config set` or the HTTP API. The state file is
-//! written atomically and only when something changes.
+//! The effective configuration is built from these layers, later ones winning:
+//!
+//! 1. built-in defaults, then the defaults of the case model;
+//! 2. drop-ins of other packages, `/usr/lib/casebmc/casebmc.d/*.toml`;
+//! 3. the administrator's file, `/etc/casebmc/casebmc.toml`;
+//! 4. the administrator's drop-ins, `/etc/casebmc/casebmc.d/*.toml` (for
+//!    settings kept elsewhere, such as a configuration repository). A file
+//!    here also hides the package drop-in of the same name;
+//! 5. the runtime state, `/var/lib/casebmc/state.toml`, which holds only the
+//!    keys changed at run time with `casebmc config set` or the HTTP API.
+//!
+//! Drop-ins are read in name order; names starting with `.` and names not
+//! ending in `.toml` are skipped. Tables merge key by key; any other value,
+//! lists included, replaces the one below. casebmc never writes any of these
+//! files but the state, which is written atomically and only when something
+//! changes.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
@@ -15,6 +25,7 @@ use toml::Value;
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/casebmc/casebmc.toml";
 pub const DEFAULT_STATE_PATH: &str = "/var/lib/casebmc/state.toml";
 pub const DEFAULT_SOCKET_PATH: &str = "/run/casebmc/casebmc.sock";
+pub const DEFAULT_VENDOR_DIR: &str = "/usr/lib/casebmc/casebmc.d";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TempUnit {
@@ -839,28 +850,142 @@ impl Default for InfluxConfig {
 pub struct Paths {
     pub config: PathBuf,
     pub state: PathBuf,
+    /// Drop-ins of other packages.
+    pub vendor: PathBuf,
 }
 
 impl Default for Paths {
     fn default() -> Self {
-        Paths { config: DEFAULT_CONFIG_PATH.into(), state: DEFAULT_STATE_PATH.into() }
+        Paths { config: DEFAULT_CONFIG_PATH.into(), state: DEFAULT_STATE_PATH.into(), vendor: DEFAULT_VENDOR_DIR.into() }
     }
+}
+
+impl Paths {
+    /// The administrator's drop-ins: `casebmc.d/` beside the config file.
+    pub fn dropin_dir(&self) -> PathBuf {
+        match self.config.parent() {
+            Some(p) => p.join("casebmc.d"),
+            None => PathBuf::from("casebmc.d"),
+        }
+    }
+}
+
+/// One file of the configuration, as read.
+#[derive(Debug, Clone)]
+pub struct Source {
+    /// The file's path.
+    pub name: String,
+    pub value: Value,
 }
 
 /// The raw layers, kept so that runtime changes can be applied and saved.
 #[derive(Debug, Clone)]
 pub struct Layers {
+    /// Every file below the runtime state, merged in order.
     pub file: Value,
     pub state: Value,
+    /// The files of `file`, lowest first.
+    pub sources: Vec<Source>,
+}
+
+/// At most this many drop-ins are read from each directory.
+pub const MAX_DROPINS: usize = 64;
+
+/// The `*.toml` files of a drop-in directory, by name (none if it is missing).
+pub fn dropins(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {}", dir.display(), e)),
+    };
+    let mut files: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            !n.starts_with('.') && n.ends_with(".toml")
+        })
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+    if files.len() > MAX_DROPINS {
+        return Err(format!("{}: more than {} drop-ins", dir.display(), MAX_DROPINS));
+    }
+    Ok(files)
+}
+
+/// Every leaf key set in a table (`oled.pages`, `rgb.color`), sorted.
+pub fn leaf_keys(v: &Value) -> Vec<String> {
+    fn walk(v: &Value, prefix: &str, out: &mut Vec<String>) {
+        match v {
+            Value::Table(t) => {
+                for (k, v) in t {
+                    let key = if prefix.is_empty() { k.clone() } else { format!("{}.{}", prefix, k) };
+                    walk(v, &key, out);
+                }
+            }
+            _ => out.push(prefix.to_string()),
+        }
+    }
+    let mut out = Vec::new();
+    walk(v, "", &mut out);
+    out.retain(|k| !k.is_empty());
+    out.sort();
+    out
 }
 
 impl Layers {
     pub fn empty() -> Self {
-        Layers { file: Value::Table(Default::default()), state: Value::Table(Default::default()) }
+        Layers { file: Value::Table(Default::default()), state: Value::Table(Default::default()), sources: Vec::new() }
+    }
+
+    /// Layers made of one file (tests, migration).
+    pub fn from_file(file: Value) -> Self {
+        Layers { file, ..Layers::empty() }
     }
 
     pub fn load(paths: &Paths) -> Result<Layers, String> {
-        Ok(Layers { file: load_toml(&paths.config)?, state: load_toml(&paths.state)? })
+        let site = dropins(&paths.dropin_dir())?;
+        let mut files: Vec<PathBuf> =
+            dropins(&paths.vendor)?.into_iter().filter(|v| !site.iter().any(|s| s.file_name() == v.file_name())).collect();
+        files.push(paths.config.clone());
+        files.extend(site);
+        let mut sources = Vec::new();
+        let mut file = Value::Table(Default::default());
+        for f in files {
+            let value = load_toml(&f)?;
+            if !value.is_table() {
+                return Err(format!("{}: not a table", f.display()));
+            }
+            merge(&mut file, &value);
+            sources.push(Source { name: f.display().to_string(), value });
+        }
+        Ok(Layers { file, state: load_toml(&paths.state)?, sources })
+    }
+
+    /// The drop-ins in effect (every source but the main config file).
+    pub fn dropin_names(&self, paths: &Paths) -> Vec<String> {
+        let main = paths.config.display().to_string();
+        self.sources.iter().filter(|s| s.name != main).map(|s| s.name.clone()).collect()
+    }
+
+    /// Where `key` is set, lowest first: the model defaults, each file and
+    /// the runtime state. Empty: only the built-in default.
+    pub fn origins(&self, key: &str, model: &str, model_defaults: &str, state_name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if toml::from_str::<Value>(model_defaults).is_ok_and(|v| get_path(&v, key).is_some()) {
+            out.push(format!("defaults of model {}", model));
+        }
+        for s in &self.sources {
+            if get_path(&s.value, key).is_some() {
+                out.push(s.name.clone());
+            }
+        }
+        if get_path(&self.state, key).is_some() {
+            out.push(state_name.to_string());
+        }
+        out
     }
 
     /// The model requested by the file or state layer (`auto` if none).
@@ -875,16 +1000,32 @@ impl Layers {
 
     /// Builds the effective config for `model_defaults` (TOML text).
     pub fn build(&self, model_defaults: &str) -> Result<Config, String> {
-        let mut v: Value = toml::from_str(model_defaults).map_err(|e| format!("model defaults: {}", e))?;
-        merge(&mut v, &self.file);
-        merge(&mut v, &self.state);
-        let cfg: Config = v.try_into().map_err(|e: toml::de::Error| e.to_string())?;
-        let errors = validate(&cfg);
-        if errors.is_empty() {
-            Ok(cfg)
-        } else {
-            Err(errors.join("; "))
-        }
+        let defaults: Value = toml::from_str(model_defaults).map_err(|e| format!("model defaults: {}", e))?;
+        let check = |layers: &[&Value]| -> Result<Config, String> {
+            let mut v = defaults.clone();
+            for l in layers {
+                merge(&mut v, l);
+            }
+            let cfg: Config = v.try_into().map_err(|e: toml::de::Error| e.to_string())?;
+            let errors = validate(&cfg);
+            if errors.is_empty() {
+                Ok(cfg)
+            } else {
+                Err(errors.join("; "))
+            }
+        };
+        check(&[&self.file, &self.state]).map_err(|e| {
+            // Name the files that are wrong on their own.
+            let mut bad: Vec<&str> = self.sources.iter().filter(|s| check(&[&s.value]).is_err()).map(|s| s.name.as_str()).collect();
+            if check(&[&self.state]).is_err() {
+                bad.push("the runtime state");
+            }
+            if bad.is_empty() {
+                e
+            } else {
+                format!("{} (in {})", e, bad.join(", "))
+            }
+        })
     }
 
     pub fn save_state(&self, path: &Path) -> std::io::Result<()> {
@@ -1249,6 +1390,86 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dropins_layer_in_order_and_mask() {
+        let d = tempfile::tempdir().unwrap();
+        let etc = d.path().join("etc");
+        let vendor = d.path().join("vendor");
+        std::fs::create_dir_all(etc.join("casebmc.d")).unwrap();
+        std::fs::create_dir_all(&vendor).unwrap();
+        let w = |p: PathBuf, s: &str| std::fs::write(p, s).unwrap();
+        w(
+            vendor.join("20-server.toml"),
+            "[services]
+dirs = [\"/run/a\"]
+stale_after = 90
+",
+        );
+        w(
+            vendor.join("30-hidden.toml"),
+            "[rgb]
+color = \"#ff0000\"
+",
+        );
+        w(vendor.join("notes.txt"), "not toml at all [");
+        w(
+            etc.join("casebmc.toml"),
+            "[services]
+stale_after = 100
+[rgb]
+brightness = 40
+",
+        );
+        w(etc.join("casebmc.d/30-hidden.toml"), "");
+        w(
+            etc.join("casebmc.d/50-site.toml"),
+            "[services]
+dirs = [\"/run/b\"]
+[oled]
+pages = [\"mix\", \"services\"]
+",
+        );
+        w(etc.join("casebmc.d/.50-site.toml.swp"), "[");
+        let paths = Paths { config: etc.join("casebmc.toml"), state: d.path().join("state.toml"), vendor };
+        w(
+            paths.state.clone(),
+            "[rgb]
+brightness = 10
+",
+        );
+        let l = Layers::load(&paths).unwrap();
+        let names: Vec<String> = l.sources.iter().map(|s| Path::new(&s.name).file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["20-server.toml", "casebmc.toml", "30-hidden.toml", "50-site.toml"]);
+        let model = crate::model::find("base").unwrap();
+        let c = l.build(model.defaults).unwrap();
+        assert_eq!(c.services.dirs, ["/run/b"], "a later list replaces an earlier one");
+        assert_eq!(c.services.stale_after, 100, "the main file is above package drop-ins");
+        assert_eq!(c.rgb.brightness, 10, "the runtime state wins");
+        assert_ne!(c.rgb.color, "#ff0000", "the empty site file hides the package drop-in");
+        assert_eq!(c.oled.pages, ["mix", "services"]);
+        let o = l.origins("services.stale_after", "base", model.defaults, "STATE");
+        assert!(o[o.len() - 2].ends_with("20-server.toml") && o[o.len() - 1].ends_with("casebmc.toml"), "{:?}", o);
+        assert_eq!(l.origins("rgb.brightness", "base", model.defaults, "STATE").last().unwrap(), "STATE");
+        assert!(l.origins("fan.up", "base", "", "STATE").is_empty());
+        assert_eq!(leaf_keys(&l.state), ["rgb.brightness"]);
+        assert_eq!(l.dropin_names(&paths).len(), 3);
+        // A wrong drop-in is named.
+        w(
+            etc.join("casebmc.d/60-bad.toml"),
+            "[services]
+interval = 0
+",
+        );
+        let e = Layers::load(&paths).unwrap().build(model.defaults).unwrap_err();
+        assert!(e.contains("60-bad.toml"), "{}", e);
+        w(
+            etc.join("casebmc.d/60-bad.toml"),
+            "[services
+",
+        );
+        assert!(Layers::load(&paths).unwrap_err().contains("60-bad.toml"));
+    }
+
+    #[test]
     fn defaults_are_valid() {
         assert!(validate(&Config::default()).is_empty(), "{:?}", validate(&Config::default()));
     }
@@ -1374,7 +1595,7 @@ mod packaged_file {
 
     #[test]
     fn shipped_config_is_valid_as_is_and_uncommented() {
-        let layers = Layers { file: toml::from_str(FILE).unwrap(), state: Value::Table(Default::default()) };
+        let layers = Layers::from_file(toml::from_str(FILE).unwrap());
         layers.build(crate::model::find("base").unwrap().defaults).unwrap();
         // Every commented example must be a valid setting too.
         let uncommented: String = FILE
@@ -1387,7 +1608,7 @@ mod packaged_file {
             })
             .map(|l| format!("{}\n", l))
             .collect();
-        let layers = Layers { file: toml::from_str(&uncommented).unwrap(), state: Value::Table(Default::default()) };
+        let layers = Layers::from_file(toml::from_str(&uncommented).unwrap());
         for m in crate::model::MODELS {
             layers.build(m.defaults).unwrap_or_else(|e| panic!("{}: {}", m.id, e));
         }

@@ -113,7 +113,12 @@ enum Cmd {
 #[derive(Subcommand)]
 enum ConfigCmd {
     /// Effective settings, or one key (`fan.up`).
-    Get { key: Option<String> },
+    Get {
+        key: Option<String>,
+        /// Also show which files set the key (lowest first; the last wins).
+        #[arg(long, requires = "key")]
+        origin: bool,
+    },
     /// Set a value: `casebmc config set rgb.style rainbow`.
     Set { key: String, value: String },
     /// Remove a runtime value (back to the file / model default).
@@ -495,8 +500,25 @@ fn run(cli: Cli) -> Result<(), String> {
             ctx.print(&v, status_text);
         }
         Cmd::Config { c } => match c {
-            ConfigCmd::Get { key } => {
-                let v = ctx.call(Request::ConfigGet { key })?;
+            ConfigCmd::Get { key, origin: true } => {
+                let v = ctx.call(Request::ConfigGet { key, origin: true })?;
+                ctx.print(&v, |v| {
+                    let value = &v["value"];
+                    let shown = if value.is_object() || value.is_array() {
+                        serde_json::to_string_pretty(value).unwrap_or_default()
+                    } else {
+                        value.as_str().map(String::from).unwrap_or_else(|| value.to_string())
+                    };
+                    let set_in: Vec<&str> = v["set_in"].as_array().into_iter().flatten().filter_map(|s| s.as_str()).collect();
+                    if set_in.is_empty() {
+                        format!("{}\nset in: built-in default\n", shown)
+                    } else {
+                        format!("{}\nset in (the last wins):\n  {}\n", shown, set_in.join("\n  "))
+                    }
+                });
+            }
+            ConfigCmd::Get { key, origin: false } => {
+                let v = ctx.call(Request::ConfigGet { key, origin: false })?;
                 if v.is_object() || v.is_array() || ctx.json {
                     println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
                 } else {
@@ -524,7 +546,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     crate::model::find(&id).ok_or_else(|| format!("unknown model `{}`", id))?
                 };
                 layers.build(m.defaults)?;
-                println!("{}: valid (checked with the {} defaults)", ctx.paths.config.display(), m.id);
+                let n = layers.dropin_names(&ctx.paths).len();
+                println!("{}: valid, with {} drop-in(s) (checked with the {} defaults)", ctx.paths.config.display(), n, m.id);
             }
         },
         Cmd::Action { action } => {

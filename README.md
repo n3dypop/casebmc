@@ -124,16 +124,30 @@ not running. `button.grab = true` takes the key away from logind instead.
 ## Configuration
 
 `/etc/casebmc/casebmc.toml` lists every setting with its default, commented
-out. Layers, lowest first: built-in defaults, the model's defaults, the file,
-runtime changes.
+out. Layers, lowest first (later ones win):
+
+1. built-in defaults, then the model's defaults;
+2. drop-ins of other packages, `/usr/lib/casebmc/casebmc.d/*.toml`;
+3. `/etc/casebmc/casebmc.toml`;
+4. your drop-ins, `/etc/casebmc/casebmc.d/*.toml`, for settings you keep
+   elsewhere (a configuration repository, a package of your own). A file here
+   with the name of a package drop-in hides that one;
+5. runtime changes (`casebmc config set`), kept in `/var/lib/casebmc/state.toml`.
+
+Drop-ins are read in name order (`50-site.toml`); names starting with `.` and
+names not ending in `.toml` are skipped. Tables merge key by key; any other
+value, lists included, replaces the one below. `casebmc config get KEY
+--origin` shows which files set a key, and `casebmc doctor` lists the
+drop-ins and any runtime values that override the files.
 
 ```sh
 casebmc config get fan
+casebmc config get oled.pages --origin
 casebmc config set fan.gpio_mode quiet
 casebmc config set oled.pages '["mix", "disk", "clock"]'
 casebmc config unset fan.gpio_mode
 casebmc config set fan.pwm_min_level 1   # keep the Pi 5 fan at least on low
-casebmc config check          # validate the file without the daemon
+casebmc config check          # validate the files without the daemon
 sudo systemctl reload casebmcd
 ```
 

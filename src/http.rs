@@ -122,7 +122,7 @@ pub fn route(method: &Method, url: &str) -> Route {
         (Method::Get, "/api/v1/history") => {
             Route::Get(Request::History { seconds: num("seconds"), points: num("points").map(|n| n as usize) })
         }
-        (Method::Get, "/api/v1/config") => Route::Get(Request::ConfigGet { key: query(url, "key").map(|s| s.to_string()) }),
+        (Method::Get, "/api/v1/config") => Route::Get(Request::ConfigGet { key: query(url, "key").map(|s| s.to_string()), origin: false }),
         (Method::Get, "/api/v1/oled") => Route::Get(Request::OledFrame),
         (Method::Post, "/api/v1/request") => Route::Post,
         (_, "/metrics" | "/" | "/api/v1/status" | "/api/v1/events" | "/api/v1/history" | "/api/v1/config" | "/api/v1/request") => {
@@ -212,7 +212,7 @@ mod tests {
             route(&Method::Get, "/api/v1/history?seconds=60&points=10"),
             Route::Get(Request::History { seconds: Some(60), points: Some(10) })
         ));
-        assert!(matches!(route(&Method::Get, "/api/v1/config?key=fan.up"), Route::Get(Request::ConfigGet { key: Some(_) })));
+        assert!(matches!(route(&Method::Get, "/api/v1/config?key=fan.up"), Route::Get(Request::ConfigGet { key: Some(_), .. })));
         assert_eq!(route(&Method::Post, "/api/v1/request"), Route::Post);
         assert_eq!(route(&Method::Delete, "/metrics"), Route::BadMethod);
         assert_eq!(route(&Method::Get, "/../etc/passwd"), Route::NotFound);

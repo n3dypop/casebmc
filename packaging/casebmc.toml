@@ -1,6 +1,7 @@
 # casebmc configuration. Every setting is optional: the defaults of the
-# detected model apply. Runtime changes (`casebmc config set`) are kept in
-# /var/lib/casebmc/state.toml and override this file.
+# detected model apply. Drop-ins in /etc/casebmc/casebmc.d/*.toml override
+# this file, and runtime changes (`casebmc config set`, kept in
+# /var/lib/casebmc/state.toml) override both.
 # After editing: sudo systemctl reload casebmcd   (check: casebmc config check)
 
 # Case model: auto, base, max, mini, nas, ups, pipower5, pro_max.
