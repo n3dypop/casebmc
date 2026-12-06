@@ -237,7 +237,8 @@ Other fields are ignored. Write a temporary file in the same directory and
 rename it over the old one, so casebmc never reads half a file; names that
 start with `.` are skipped. Delete the file to remove the service. A service
 whose `checked` time is older than `services.stale_after` seconds (60), or
-whose file cannot be read or has no valid `state`, shows as `unknown`.
+whose file cannot be read (symbolic links and anything but a regular file
+are not read) or has no valid `state`, shows as `unknown`.
 Directories are read every `services.interval` seconds (5), and must be
 readable by the `casebmc` user. At most 32 services are shown.
 

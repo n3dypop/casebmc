@@ -16,13 +16,15 @@
 //! time); after `services.stale_after` seconds without a newer one the
 //! service shows as `unknown`. Writers replace the file in one step (write a
 //! temporary file in the same directory, then rename it); names starting with
-//! `.` are skipped. Deleting the file removes the service.
+//! `.` are skipped. Deleting the file removes the service. Symbolic links and
+//! anything but a regular file are not read (the service shows as `unknown`).
 
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -238,8 +240,17 @@ pub fn parse(name: &str, file: &str, data: Result<&[u8], String>, mtime: Option<
     s
 }
 
+/// Opens without following a link and without waiting: a FIFO named like a
+/// state file would otherwise block the reader (and with it every service's
+/// state and staleness) until something writes to it.
 fn read_limited(path: &Path) -> Result<(Vec<u8>, Option<u64>), String> {
-    let f = fs::File::open(path).map_err(|e| e.to_string())?;
+    let f = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).map_err(|e| {
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            "a symbolic link".to_string()
+        } else {
+            e.to_string()
+        }
+    })?;
     let meta = f.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("not a regular file".into());
@@ -385,6 +396,25 @@ mod tests {
         let s = p(&format!(r#"{{"state":"up","checked":1000,"label":"{0}","detail":"{0}"}}"#, long), None, 1000);
         assert_eq!(s.label.chars().count(), MAX_LABEL_CHARS);
         assert_eq!(s.detail.chars().count(), MAX_DETAIL_CHARS);
+    }
+
+    #[test]
+    fn fifos_and_links_do_not_block() {
+        let d = tempfile::tempdir().unwrap();
+        let fifo = d.path().join("pipe.json");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: c is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o644) }, 0);
+        fs::write(d.path().join("real.txt"), r#"{"state":"up","checked":1000}"#).unwrap();
+        std::os::unix::fs::symlink(d.path().join("real.txt"), d.path().join("link.json")).unwrap();
+        fs::write(d.path().join("dns.json"), r#"{"state":"up","checked":1000}"#).unwrap();
+        let (s, _) = scan(&[d.path().display().to_string()], 1000, 60);
+        let get = |n: &str| s.list.iter().find(|x| x.name == n).unwrap();
+        assert_eq!(get("dns").state, State::Up);
+        assert_eq!(get("pipe").state, State::Unknown);
+        assert!(get("pipe").error.as_deref().unwrap().contains("not a regular file"));
+        assert_eq!(get("link").state, State::Unknown);
+        assert!(get("link").error.as_deref().unwrap().contains("symbolic link"));
     }
 
     #[test]
