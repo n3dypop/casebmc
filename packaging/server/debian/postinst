@@ -20,8 +20,8 @@ if [ "$1" = "configure" ]; then
         fi
     done
     systemctl start --no-block casebmc-host-status.service >/dev/null 2>&1 || true
-    # Running monitors move to the new program. The stacks keep running;
-    # each monitor runs ON_DOWN, then ON_UP after its first good checks.
+    # Running monitors move to the new program. The stacks keep running; a
+    # monitor that was up hands over without ON_DOWN (from 0.5.1 on).
     if [ -n "$2" ]; then
         systemctl try-restart 'casebmc-stack-monitor@*.service' >/dev/null 2>&1 || true
     else

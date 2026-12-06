@@ -14,8 +14,13 @@
 //! - A container of the stack being killed, stopped, dying, running out of
 //!   memory or paused makes it down at once.
 //! - When the monitor ends (the stack stopping, shutdown, or the monitor
-//!   failing), `ON_DOWN` always runs. The state left is `stopped` when the
-//!   stack was stopped, `down` when the monitor or the stack failed.
+//!   failing), `ON_DOWN` runs. The state left is `stopped` when the stack
+//!   was stopped, `down` when the monitor or the stack failed.
+//! - The one exception is a restart of the monitor alone (`systemctl
+//!   restart`, or a package upgrade) while the stack keeps running and the
+//!   state is `up`: the old monitor hands over without `ON_DOWN`, and the
+//!   new one, started within `HANDOVER_WINDOW`, begins `up` without the
+//!   `ON_DOWN` at start. Its checks and events then go on as usual.
 //!
 //! `<stack>/monitor.conf` (optional), `KEY=value` lines:
 //!
@@ -46,6 +51,8 @@ const STOP_ACTIONS: [&str; 5] = ["kill", "stop", "die", "oom", "pause"];
 const HOOK_TIMEOUT: Duration = Duration::from_secs(90);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long after a handover a new monitor may take it over.
+const HANDOVER_WINDOW: u64 = 120;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Conf {
@@ -184,11 +191,28 @@ pub struct Tracker {
     /// Down only as the safe side at start: shown as `starting` until a
     /// verdict.
     pub initial: bool,
+    /// Set by a monitor that ended handing over to the next one (the time).
+    pub handover: Option<u64>,
 }
 
 impl Tracker {
     pub fn new(now: u64) -> Tracker {
-        Tracker { state: Word::Starting, since: now, ok: 0, ng: 0, last: String::new(), initial: true }
+        Tracker { state: Word::Starting, since: now, ok: 0, ng: 0, last: String::new(), initial: true, handover: None }
+    }
+
+    /// Begins from the state a previous monitor handed over, if it did so
+    /// `up` within `HANDOVER_WINDOW` of `now`.
+    pub fn take_over(&mut self, prev: &Value, now: u64) -> bool {
+        let at = prev["handover"].as_u64();
+        let fresh = at.is_some_and(|t| t <= now && now - t <= HANDOVER_WINDOW);
+        if !fresh || prev["state"].as_str() != Some("up") {
+            return false;
+        }
+        self.state = Word::Up;
+        self.initial = false;
+        self.since = prev["since"].as_u64().unwrap_or(now);
+        self.last = "taken over from the previous monitor".into();
+        true
     }
 
     pub fn reported(&self) -> Word {
@@ -251,7 +275,7 @@ impl Tracker {
     }
 
     pub fn to_json(&self, name: &str, now: u64) -> Value {
-        json!({
+        let mut v = json!({
             "stack": name,
             "state": self.reported().name(),
             "since": self.since,
@@ -260,7 +284,11 @@ impl Tracker {
             "ng": self.ng,
             "last": self.last,
             "detail": self.last,
-        })
+        });
+        if let Some(t) = self.handover {
+            v["handover"] = json!(t);
+        }
+        v
     }
 }
 
@@ -385,14 +413,20 @@ pub fn run(dirs: &Dirs, name: &str) -> Result<(), String> {
         if m.conf.check.is_empty() { "every container running and healthy" } else { &m.conf.check },
         m.conf.interval
     );
-    m.save();
-    // Down to begin with: the safe side.
-    while !m.hook("ON_DOWN") {
+    let prev = read_state(dirs, name).unwrap_or(Value::Null);
+    if m.t.take_over(&prev, unix_secs()) {
+        println!("taken over from the previous monitor: up, no ON_DOWN");
         m.save();
-        std::thread::sleep(interval);
+    } else {
+        m.save();
+        // Down to begin with: the safe side.
+        while !m.hook("ON_DOWN") {
+            m.save();
+            std::thread::sleep(interval);
+        }
+        m.t.state = Word::Down;
+        m.save();
     }
-    m.t.state = Word::Down;
-    m.save();
     let (tx, rx) = mpsc::channel();
     {
         let project = project.clone();
@@ -447,12 +481,57 @@ fn end_reason(name: &str) -> (Word, String) {
     }
 }
 
-/// `ExecStopPost` of the monitor's unit: always runs `ON_DOWN` (6 tries,
-/// 5 s apart).
+/// Whether the monitor ends only to start again while its stack keeps
+/// running: `jobs` is `systemctl list-jobs --no-legend` (JOB UNIT TYPE
+/// STATE), `stack_state` the stack unit's `ActiveState`.
+pub fn restarting_alone(jobs: &str, monitor_unit: &str, stack_unit: &str, stack_state: &str) -> bool {
+    let mut restart = false;
+    for l in jobs.lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        match (f.get(1), f.get(2)) {
+            (Some(u), _) if *u == stack_unit => return false,
+            (Some(u), Some(t)) if *u == monitor_unit => restart = matches!(*t, "restart" | "try-restart" | "reload-or-restart"),
+            _ => {}
+        }
+    }
+    restart && stack_state == "active"
+}
+
+/// Asks systemd whether this stop is a restart of the monitor alone (see
+/// `restarting_alone`); any doubt counts as no.
+fn handing_over(name: &str) -> bool {
+    if std::env::var("SERVICE_RESULT").map_or(true, |r| r != "success") {
+        return false;
+    }
+    let mut jobs = Command::new("systemctl");
+    jobs.args(["list-jobs", "--no-legend", "--no-pager"]);
+    let jobs = run_captured(jobs, Duration::from_secs(10));
+    let mut state = Command::new("systemctl");
+    state.args(["show", "-P", "ActiveState", &super::stack::unit(name)]);
+    let state = run_captured(state, Duration::from_secs(10));
+    jobs.ok && state.ok && restarting_alone(&jobs.stdout, &super::stack::monitor_unit(name), &super::stack::unit(name), state.stdout.trim())
+}
+
+/// `ExecStopPost` of the monitor's unit: runs `ON_DOWN` (6 tries, 5 s
+/// apart), except when handing over `up` to the next monitor.
 pub fn stop(dirs: &Dirs, name: &str) -> Result<(), String> {
     // Not stack_dir(): ON_DOWN must run even if the stack was removed meanwhile.
     if !super::is_stack_name(name) {
         return Err(format!("`{}` is not a stack name", name));
+    }
+    let prev = read_state(dirs, name);
+    if prev.as_ref().and_then(|v| v["state"].as_str()) == Some("up") && handing_over(name) {
+        let now = unix_secs();
+        let mut t = Tracker::new(now);
+        t.state = Word::Up;
+        t.initial = false;
+        t.since = prev.as_ref().and_then(|v| v["since"].as_u64()).unwrap_or(now);
+        t.last = "the monitor is restarting; the stack keeps running".into();
+        t.handover = Some(now);
+        let m = Monitor { dirs, name, conf: Conf::default(), t };
+        m.save();
+        println!("handing over to the next monitor: up, no ON_DOWN");
+        return Ok(());
     }
     let mut m = Monitor { dirs, name, conf: load_conf(dirs, name), t: Tracker::new(unix_secs()) };
     m.t.initial = false;
@@ -607,5 +686,40 @@ mod tests {
         };
         assert!(m.hook("ON_DOWN"));
         assert!(!m.hook("ON_UP"));
+    }
+
+    #[test]
+    fn handover_only_on_a_restart_of_the_monitor_alone() {
+        let (mon, stack) = ("casebmc-stack-monitor@web.service", "casebmc-stack@web.service");
+        let restart = "123 casebmc-stack-monitor@web.service restart running\n";
+        assert!(restarting_alone(restart, mon, stack, "active"));
+        assert!(restarting_alone("9 casebmc-stack-monitor@web.service try-restart running\n", mon, stack, "active"));
+        // Stopped (the stack stopping, shutdown), or no job seen: ON_DOWN.
+        assert!(!restarting_alone("123 casebmc-stack-monitor@web.service stop running\n", mon, stack, "active"));
+        assert!(!restarting_alone("", mon, stack, "active"));
+        // The stack has a job of its own (restart, stop) or is not active.
+        assert!(!restarting_alone(&format!("{}124 casebmc-stack@web.service restart waiting\n", restart), mon, stack, "active"));
+        assert!(!restarting_alone(restart, mon, stack, "deactivating"));
+        // Another stack's jobs do not count.
+        assert!(restarting_alone(&format!("{}5 casebmc-stack@db.service stop running\n", restart), mon, stack, "active"));
+        assert!(!restarting_alone("123 casebmc-stack-monitor@webx.service restart running\n", mon, stack, "active"));
+    }
+
+    #[test]
+    fn take_over_needs_a_fresh_up_handover() {
+        let mut t = Tracker::new(0);
+        t.handover = Some(1000);
+        let v = t.to_json("web", 1000);
+        assert_eq!(v["handover"], 1000);
+        let prev = json!({ "state": "up", "since": 50, "handover": 1000 });
+        let mut n = Tracker::new(1010);
+        assert!(n.take_over(&prev, 1010));
+        assert_eq!((n.reported(), n.since, n.initial), (Word::Up, 50, false));
+        assert!(n.to_json("web", 1010).get("handover").is_none());
+        assert!(!Tracker::new(0).take_over(&prev, 1000 + HANDOVER_WINDOW + 1));
+        assert!(!Tracker::new(0).take_over(&prev, 999));
+        assert!(!Tracker::new(0).take_over(&json!({ "state": "down", "handover": 1000 }), 1000));
+        assert!(!Tracker::new(0).take_over(&json!({ "state": "up", "since": 50 }), 1000));
+        assert!(!Tracker::new(0).take_over(&Value::Null, 1000));
     }
 }

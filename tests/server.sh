@@ -53,10 +53,26 @@ wait_for up 60
 casebmc-stack reload demo
 grep -q "^reload demo demo\$" "$OUT/hooks" || fail "reload"
 
+# Only the monitor restarts (a package upgrade): handed over up, no ON_DOWN.
+systemctl restart casebmc-stack-monitor@demo.service
+wait_for up 10
+sleep 3
+[ "$(casebmc-stack state demo)" = up ] || fail "not up after the monitor's restart"
+[ "$(count ON_DOWN)" = 2 ] || fail "ON_DOWN ran at the monitor's restart"
+[ "$(count ON_UP)" = 2 ] || fail "ON_UP ran at the monitor's restart"
+journalctl --no-pager -u casebmc-stack-monitor@demo.service | grep -q "taken over from the previous monitor" ||
+    fail "the new monitor did not take over"
+
+# The stack restarts: its monitor is restarted with it, and ON_DOWN runs.
+casebmc-stack restart demo
+wait_for up 60
+[ "$(count ON_DOWN)" = 4 ] || fail "ON_DOWN did not run at the stack's restart (stop and start)"
+[ "$(count ON_UP)" = 3 ] || fail "ON_UP did not run after the stack's restart"
+
 # The monitor stops first and leaves `stopped`; the containers go.
 casebmc-stack down demo
 wait_for stopped 30
-[ "$(count ON_DOWN)" = 3 ] || fail "ON_DOWN did not run at the stop"
+[ "$(count ON_DOWN)" = 5 ] || fail "ON_DOWN did not run at the stop"
 [ -z "$(containers)" ] || fail "containers left behind"
 grep -q "^post-stop demo demo\$" "$OUT/hooks" || fail "post-stop did not run"
 ! systemctl is-enabled --quiet casebmc-stack@demo.service || fail "still enabled"

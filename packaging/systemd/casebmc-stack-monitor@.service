@@ -9,7 +9,8 @@ After=casebmc-stack@%i.service docker.service network-online.target
 [Service]
 ExecStart=/usr/sbin/casebmc-stack __monitor %i
 # Whether the stack stopped, the host shuts down or the monitor failed:
-# ON_DOWN always runs.
+# ON_DOWN runs. A restart of this unit alone while the stack runs and is up
+# hands over to the next monitor without ON_DOWN.
 ExecStopPost=/usr/sbin/casebmc-stack __monitor-stop %i
 Restart=always
 RestartSec=5

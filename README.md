@@ -344,9 +344,13 @@ The monitor:
   the next check if it fails);
 - makes it `down` at once when Docker reports a container of the stack
   killed, stopped, dead, out of memory or paused;
-- always runs `ON_DOWN` when it ends, and leaves `stopped` when the stack
-  was stopped (or the host shuts down), `down` when the monitor or the stack
-  failed.
+- runs `ON_DOWN` when it ends, and leaves `stopped` when the stack was
+  stopped (or the host shuts down), `down` when the monitor or the stack
+  failed;
+- except when only the monitor restarts (`systemctl restart` of its unit, or
+  a package upgrade) while the stack keeps running and is `up`: then the old
+  monitor hands over without `ON_DOWN`, and the new one, if it starts within
+  2 minutes, begins `up` without the `ON_DOWN` at start.
 
 `monitor.conf`, `KEY=value` lines (`#` starts a comment):
 
