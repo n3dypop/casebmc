@@ -672,17 +672,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     ctx.print(&shown, |v| {
                         let m = v.as_object().cloned().unwrap_or_default();
                         let w = m.keys().map(|k| k.len()).max().unwrap_or(0);
-                        m.iter()
-                            .map(|(k, v)| {
-                                format!(
-                                    "{:w$}  {}
-",
-                                    k,
-                                    v.as_str().unwrap_or(""),
-                                    w = w
-                                )
-                            })
-                            .collect()
+                        m.iter().map(|(k, v)| format!("{:w$}  {}\n", k, v.as_str().unwrap_or(""), w = w)).collect()
                     });
                     return Ok(());
                 }

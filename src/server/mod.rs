@@ -132,12 +132,7 @@ pub fn run_captured(mut cmd: Command, timeout: Duration) -> Outcome {
         }
     };
     let stdout = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
-    let text = format!(
-        "{}
-{}",
-        stdout,
-        String::from_utf8_lossy(&err.join().unwrap_or_default())
-    );
+    let text = format!("{}\n{}", stdout, String::from_utf8_lossy(&err.join().unwrap_or_default()));
     let last = text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").to_string();
     let (ok, message) = match status {
         None => (false, "timed out".into()),
@@ -178,16 +173,7 @@ mod tests {
     fn captured_commands_and_timeouts() {
         let mut c = Command::new("sh");
         c.args(["-c", "echo one; echo two >&2; exit 0"]);
-        assert_eq!(
-            run_captured(c, Duration::from_secs(5)),
-            Outcome {
-                ok: true,
-                message: "two".into(),
-                stdout: "one
-"
-                .into()
-            }
-        );
+        assert_eq!(run_captured(c, Duration::from_secs(5)), Outcome { ok: true, message: "two".into(), stdout: "one\n".into() });
         let mut c = Command::new("sh");
         c.args(["-c", "exit 3"]);
         assert_eq!(run_captured(c, Duration::from_secs(5)).message, "exit status 3");
@@ -217,20 +203,8 @@ mod tests {
             vendor: d.path().join("vendor"),
         };
         std::fs::create_dir_all(d.path().join("etc/casebmc.d")).unwrap();
-        std::fs::write(
-            &paths.config,
-            "[server]
-state_dir = \"/run/x\"
-",
-        )
-        .unwrap();
-        std::fs::write(
-            d.path().join("etc/casebmc.d/50-site.toml"),
-            "[server]
-stacks_dir = \"/opt/stacks\"
-",
-        )
-        .unwrap();
+        std::fs::write(&paths.config, "[server]\nstate_dir = \"/run/x\"\n").unwrap();
+        std::fs::write(d.path().join("etc/casebmc.d/50-site.toml"), "[server]\nstacks_dir = \"/opt/stacks\"\n").unwrap();
         let (s, skipped) = crate::config::load_server(&paths).unwrap();
         assert_eq!((s.stacks_dir.as_str(), s.state_dir.as_str(), skipped.len()), ("/opt/stacks", "/run/x", 0));
         // The main file unreadable (as for most users): the drop-in still counts.
@@ -240,13 +214,7 @@ stacks_dir = \"/opt/stacks\"
             assert_eq!((s.stacks_dir.as_str(), s.state_dir.as_str()), ("/opt/stacks", "/run/casebmc-server"));
             assert_eq!(skipped, [paths.config.display().to_string()]);
         }
-        std::fs::write(
-            d.path().join("etc/casebmc.d/60-bad.toml"),
-            "[server]
-stacks_dir = \"srv\"
-",
-        )
-        .unwrap();
+        std::fs::write(d.path().join("etc/casebmc.d/60-bad.toml"), "[server]\nstacks_dir = \"srv\"\n").unwrap();
         assert!(crate::config::load_server(&paths).unwrap_err().contains("absolute"));
     }
 

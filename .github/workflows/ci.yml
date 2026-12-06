@@ -59,9 +59,7 @@ jobs:
           sudo install -m 755 target/release/casebmc-stack /usr/sbin/
           sudo install -m 644 packaging/systemd/casebmc-stack@.service packaging/systemd/casebmc-stack-monitor@.service /etc/systemd/system/
           sudo install -d /etc/casebmc/casebmc.d
-          printf '[server]
-stacks_dir = "%s"
-' "$PWD/tests/stacks" | sudo tee /etc/casebmc/casebmc.d/50-ci.toml
+          printf '[server]\nstacks_dir = "%s"\n' "$PWD/tests/stacks" | sudo tee /etc/casebmc/casebmc.d/50-ci.toml
           sudo systemctl daemon-reload
           docker compose version
       - run: sudo sh tests/server.sh

@@ -1465,45 +1465,15 @@ mod tests {
         std::fs::create_dir_all(etc.join("casebmc.d")).unwrap();
         std::fs::create_dir_all(&vendor).unwrap();
         let w = |p: PathBuf, s: &str| std::fs::write(p, s).unwrap();
-        w(
-            vendor.join("20-server.toml"),
-            "[services]
-dirs = [\"/run/a\"]
-stale_after = 90
-",
-        );
-        w(
-            vendor.join("30-hidden.toml"),
-            "[rgb]
-color = \"#ff0000\"
-",
-        );
+        w(vendor.join("20-server.toml"), "[services]\ndirs = [\"/run/a\"]\nstale_after = 90\n");
+        w(vendor.join("30-hidden.toml"), "[rgb]\ncolor = \"#ff0000\"\n");
         w(vendor.join("notes.txt"), "not toml at all [");
-        w(
-            etc.join("casebmc.toml"),
-            "[services]
-stale_after = 100
-[rgb]
-brightness = 40
-",
-        );
+        w(etc.join("casebmc.toml"), "[services]\nstale_after = 100\n[rgb]\nbrightness = 40\n");
         w(etc.join("casebmc.d/30-hidden.toml"), "");
-        w(
-            etc.join("casebmc.d/50-site.toml"),
-            "[services]
-dirs = [\"/run/b\"]
-[oled]
-pages = [\"mix\", \"services\"]
-",
-        );
+        w(etc.join("casebmc.d/50-site.toml"), "[services]\ndirs = [\"/run/b\"]\n[oled]\npages = [\"mix\", \"services\"]\n");
         w(etc.join("casebmc.d/.50-site.toml.swp"), "[");
         let paths = Paths { config: etc.join("casebmc.toml"), state: d.path().join("state.toml"), vendor };
-        w(
-            paths.state.clone(),
-            "[rgb]
-brightness = 10
-",
-        );
+        w(paths.state.clone(), "[rgb]\nbrightness = 10\n");
         let l = Layers::load(&paths).unwrap();
         let names: Vec<String> = l.sources.iter().map(|s| Path::new(&s.name).file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["20-server.toml", "casebmc.toml", "30-hidden.toml", "50-site.toml"]);
@@ -1521,19 +1491,10 @@ brightness = 10
         assert_eq!(leaf_keys(&l.state), ["rgb.brightness"]);
         assert_eq!(l.dropin_names(&paths).len(), 3);
         // A wrong drop-in is named.
-        w(
-            etc.join("casebmc.d/60-bad.toml"),
-            "[services]
-interval = 0
-",
-        );
+        w(etc.join("casebmc.d/60-bad.toml"), "[services]\ninterval = 0\n");
         let e = Layers::load(&paths).unwrap().build(model.defaults).unwrap_err();
         assert!(e.contains("60-bad.toml"), "{}", e);
-        w(
-            etc.join("casebmc.d/60-bad.toml"),
-            "[services
-",
-        );
+        w(etc.join("casebmc.d/60-bad.toml"), "[services\n");
         assert!(Layers::load(&paths).unwrap_err().contains("60-bad.toml"));
     }
 

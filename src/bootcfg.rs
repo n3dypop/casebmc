@@ -236,47 +236,11 @@ mod tests {
     #[test]
     fn overlays_follow_the_config_and_os_prefix() {
         let c = Path::new("/boot/firmware/config.txt");
-        assert_eq!(
-            overlay_dir(
-                c,
-                "dtparam=spi=on
-"
-            ),
-            Path::new("/boot/firmware/overlays")
-        );
-        assert_eq!(
-            overlay_dir(
-                c,
-                "os_prefix=current/
-"
-            ),
-            Path::new("/boot/firmware/current/overlays")
-        );
-        assert_eq!(
-            overlay_dir(
-                c,
-                "os_prefix=new-
-"
-            ),
-            Path::new("/boot/firmware/overlays")
-        );
-        assert_eq!(
-            overlay_dir(
-                c,
-                "os_prefix=../x/
-"
-            ),
-            Path::new("/boot/firmware/overlays")
-        );
-        assert_eq!(
-            overlay_dir(
-                c,
-                "[pi4]
-os_prefix=old/
-"
-            ),
-            Path::new("/boot/firmware/overlays")
-        );
+        assert_eq!(overlay_dir(c, "dtparam=spi=on\n"), Path::new("/boot/firmware/overlays"));
+        assert_eq!(overlay_dir(c, "os_prefix=current/\n"), Path::new("/boot/firmware/current/overlays"));
+        assert_eq!(overlay_dir(c, "os_prefix=new-\n"), Path::new("/boot/firmware/overlays"));
+        assert_eq!(overlay_dir(c, "os_prefix=../x/\n"), Path::new("/boot/firmware/overlays"));
+        assert_eq!(overlay_dir(c, "[pi4]\nos_prefix=old/\n"), Path::new("/boot/firmware/overlays"));
     }
 
     #[test]
