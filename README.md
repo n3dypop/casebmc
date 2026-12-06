@@ -188,7 +188,7 @@ items = [
 |---|---|
 | `text` | `x`, `y`, `text`; `font` tiny (4x6), small (6x10, default), medium (7x13 bold), large (10x20); `align` left, center, right |
 | `bar` | `x`, `y`, `w`, `h`, `value` (a variable), `min` (0), `max` (100) |
-| `icon` | `x`, `y`, `name`: lan, wifi, cpu, ram, temp, fan, disk, sd, usb, plug, bolt |
+| `icon` | `x`, `y`, `name`: lan, wifi, cpu, ram, temp, fan, disk, sd, usb, plug, bolt, battery, charging |
 | `line` | `x1`, `y1`, `x2`, `y2` |
 | `rect` | `x`, `y`, `w`, `h`, `fill` (false) |
 | `image` | `x`, `y`, `file`: a PBM (P1 or P4, at most 128x64) in /etc/casebmc/oled/; black pixels light up |

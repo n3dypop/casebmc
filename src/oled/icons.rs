@@ -147,6 +147,32 @@ pub const BOLT: Icon = [
     "..........",
 ];
 
+pub const BATTERY: Icon = [
+    "..........",
+    "#########.",
+    "#.......#.",
+    "#.......##",
+    "#.......##",
+    "#.......##",
+    "#.......#.",
+    "#########.",
+    "..........",
+    "..........",
+];
+
+pub const CHARGING: Icon = [
+    "..........",
+    "#########.",
+    "#....##.#.",
+    "#...##..##",
+    "#.#####.##",
+    "#..##...##",
+    "#.##....#.",
+    "#########.",
+    "..........",
+    "..........",
+];
+
 /// Icon names for custom pages.
 pub const NAMES: &[(&str, &Icon)] = &[
     ("lan", &LAN),
@@ -160,6 +186,8 @@ pub const NAMES: &[(&str, &Icon)] = &[
     ("usb", &USB),
     ("plug", &PLUG),
     ("bolt", &BOLT),
+    ("battery", &BATTERY),
+    ("charging", &CHARGING),
 ];
 
 pub fn by_name(name: &str) -> Option<&'static Icon> {
