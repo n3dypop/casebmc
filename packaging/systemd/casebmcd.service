@@ -34,6 +34,8 @@ PrivateTmp=yes
 ProtectControlGroups=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
+# ProtectClock does not restrict the device nodes casebmcd uses (I2C, SPI,
+# GPIO, input); checked with systemd 257.
 ProtectClock=yes
 ProtectHostname=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK

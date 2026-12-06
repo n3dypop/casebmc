@@ -12,6 +12,10 @@
 //! public above. A token in a header (not a cookie) also rules out CSRF.
 //! `http.enable` and `http.listen` take effect at the next start; turning
 //! `enable` off and reloading makes the listener answer 503 until then.
+//!
+//! tiny_http sets no read timeout on connections, so a slow client holds a
+//! connection open; the listener is meant for localhost, or for a reverse
+//! proxy that bounds requests.
 
 use crate::daemon::Shared;
 use crate::ipc::{Request, Response as IpcResponse};
@@ -29,13 +33,17 @@ pub fn run(sh: Arc<Shared>) {
         return;
     }
     let server = match Server::http(&cfg.http.listen) {
-        Ok(s) => s,
+        Ok(s) => Arc::new(s),
         Err(e) => {
             log::error!("HTTP: cannot listen on {}: {}", cfg.http.listen, e);
             return;
         }
     };
-    let loopback = cfg.http.listen.starts_with("127.") || cfg.http.listen.starts_with("[::1]") || cfg.http.listen.starts_with("localhost:");
+    // `stop` unblocks the wait below. Checked after storing the server, so a
+    // stop in between is not missed.
+    *sh.http_server.lock().unwrap_or_else(|e| e.into_inner()) = Some(server.clone());
+    // Validation makes `listen` an address.
+    let loopback = cfg.http.listen.parse::<std::net::SocketAddr>().is_ok_and(|a| a.ip().is_loopback());
     log::info!("HTTP API on http://{}", cfg.http.listen);
     if !loopback {
         log::warn!("HTTP API listens beyond localhost ({}); keep the token secret and prefer a TLS reverse proxy", cfg.http.listen);
@@ -43,10 +51,10 @@ pub fn run(sh: Arc<Shared>) {
     if token(&sh).is_none() {
         log::warn!("HTTP: no API token ({}); only public endpoints answer", cfg.http.token_file);
     }
-    let slots = crate::util::Slots::new(MAX_CLIENTS);
+    let slots = crate::sync::Slots::new(MAX_CLIENTS);
     while !sh.stopping() {
-        match server.recv_timeout(Duration::from_millis(500)) {
-            Ok(Some(req)) => {
+        match server.recv() {
+            Ok(req) => {
                 let Some(slot) = slots.take() else {
                     json(req, 503, &IpcResponse::err("busy"));
                     continue;
@@ -57,12 +65,20 @@ pub fn run(sh: Arc<Shared>) {
                     handle(&sh, req);
                 });
             }
-            Ok(None) => {}
+            Err(_) if sh.stopping() => break,
             Err(e) => {
                 log::warn!("HTTP: {}", e);
                 std::thread::sleep(Duration::from_millis(500));
             }
         }
+    }
+}
+
+/// Makes [`run`] return: wakes its wait for a request. Call after the stop
+/// flag is set.
+pub fn stop(sh: &Shared) {
+    if let Some(s) = sh.http_server.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        s.unblock();
     }
 }
 
@@ -125,9 +141,11 @@ pub fn route(method: &Method, url: &str) -> Route {
         (Method::Get, "/api/v1/config") => Route::Get(Request::ConfigGet { key: query(url, "key").map(|s| s.to_string()), origin: false }),
         (Method::Get, "/api/v1/oled") => Route::Get(Request::OledFrame),
         (Method::Post, "/api/v1/request") => Route::Post,
-        (_, "/metrics" | "/" | "/api/v1/status" | "/api/v1/events" | "/api/v1/history" | "/api/v1/config" | "/api/v1/request") => {
-            Route::BadMethod
-        }
+        (
+            _,
+            "/metrics" | "/" | "/status.js" | "/api/v1/status" | "/api/v1/events" | "/api/v1/history" | "/api/v1/config" | "/api/v1/oled"
+            | "/api/v1/request",
+        ) => Route::BadMethod,
         _ => Route::NotFound,
     }
 }
@@ -215,6 +233,7 @@ mod tests {
         assert!(matches!(route(&Method::Get, "/api/v1/config?key=fan.up"), Route::Get(Request::ConfigGet { key: Some(_), .. })));
         assert_eq!(route(&Method::Post, "/api/v1/request"), Route::Post);
         assert_eq!(route(&Method::Delete, "/metrics"), Route::BadMethod);
+        assert_eq!(route(&Method::Post, "/api/v1/oled"), Route::BadMethod);
         assert_eq!(route(&Method::Get, "/../etc/passwd"), Route::NotFound);
     }
 }

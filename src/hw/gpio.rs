@@ -261,7 +261,7 @@ impl Line {
     /// Waits up to `timeout` for an edge. Returns the edge, or `None` on timeout.
     pub fn wait_edge(&mut self, timeout: Duration) -> io::Result<Option<Edge>> {
         // Returns early at a stop, so the wait can be long.
-        if crate::util::poll_in(self.file.as_raw_fd(), timeout)? == 0 {
+        if crate::sync::poll_in(self.file.as_raw_fd(), timeout)? == 0 {
             return Ok(None);
         }
         let mut buf = [0u8; std::mem::size_of::<LineEvent>()];

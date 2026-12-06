@@ -94,6 +94,20 @@ pub fn estimate_runtime(percent: u8, stop_percent: u8, capacity_mah: u32, discha
 pub struct Sim {
     vbus: bool,
     percent: f64,
+    shutdown_percentage: u8,
+}
+
+/// Values that rarely change (firmware, board id, settings): read when the
+/// board is opened and about once a minute, not with every reading.
+#[derive(Debug, Clone, Default)]
+pub struct BoardInfo {
+    pub shutdown_percentage: Option<u8>,
+    pub firmware: Option<String>,
+    pub board_id: Option<String>,
+    pub default_on: Option<bool>,
+    pub internal_resistance_mohm: Option<u32>,
+    pub charge_current_max_ma: Option<u32>,
+    pub driver_version: Option<String>,
 }
 
 pub enum Backend {
@@ -103,33 +117,61 @@ pub enum Backend {
 }
 
 impl Backend {
-    pub fn open(cfg: &UpsConfig, bus: u32, simulate: bool) -> Option<Backend> {
+    /// Opens the board; the error says why it was not found.
+    pub fn open(cfg: &UpsConfig, bus: u32, simulate: bool) -> Result<Backend, String> {
         use crate::config::UpsBackend::*;
         if simulate {
-            return Some(Backend::Sim(Sim { vbus: true, percent: 100.0 }));
+            return Ok(Backend::Sim(Sim { vbus: true, percent: 100.0, shutdown_percentage: cfg.shutdown_percentage }));
         }
         let sysfs = PathBuf::from(SYSFS);
         match cfg.backend {
-            Off => None,
-            Sysfs => sysfs.exists().then_some(Backend::Sysfs(sysfs)),
+            Off => Err("ups.backend is off".into()),
+            Sysfs if sysfs.exists() => Ok(Backend::Sysfs(sysfs)),
+            Sysfs => Err(format!("no {} (driver not loaded)", SYSFS)),
             I2c => Self::open_i2c(bus, cfg.i2c_address),
-            Auto => {
-                if sysfs.exists() {
-                    Some(Backend::Sysfs(sysfs))
-                } else {
-                    Self::open_i2c(bus, cfg.i2c_address)
-                }
-            }
+            Auto if sysfs.exists() => Ok(Backend::Sysfs(sysfs)),
+            Auto => Self::open_i2c(bus, cfg.i2c_address),
         }
     }
 
-    fn open_i2c(bus: u32, addr: u16) -> Option<Backend> {
-        match I2c::open(bus, addr) {
-            Ok(d) if d.read_byte_data(12).is_ok() => Some(Backend::I2c { dev: d, bus, addr }),
-            Ok(_) => None,
-            Err(e) => {
-                log::warn!("UPS at I2C 0x{:02x}: {}", addr, e);
-                None
+    fn open_i2c(bus: u32, addr: u16) -> Result<Backend, String> {
+        let d = I2c::open(bus, addr).map_err(|e| format!("I2C bus {} address 0x{:02x}: {}", bus, addr, e))?;
+        match d.read_byte_data(12) {
+            Ok(_) => Ok(Backend::I2c { dev: d, bus, addr }),
+            Err(e) => Err(format!("no answer at I2C bus {} address 0x{:02x}: {}", bus, addr, e)),
+        }
+    }
+
+    /// Reads the values that rarely change (see [`BoardInfo`]).
+    pub fn board_info(&mut self) -> BoardInfo {
+        match self {
+            Backend::Sysfs(p) => BoardInfo {
+                shutdown_percentage: read_i64(p.join("shutdown_percentage")).map(|v| v as u8),
+                firmware: read_trim(p.join("firmware_version")).ok(),
+                board_id: read_trim(p.join("board_id")).ok(),
+                default_on: read_i64(p.join("default_on")).map(|v| v != 0),
+                internal_resistance_mohm: read_i64(p.join("battery_internal_resistor")).map(|v| v as u32),
+                charge_current_max_ma: None,
+                driver_version: read_trim(p.join("driver_version")).ok(),
+            },
+            Backend::I2c { dev, .. } => {
+                let w = |r: u8| dev.read_word_data(r);
+                let b = |r: u8| dev.read_byte_data(r);
+                BoardInfo {
+                    shutdown_percentage: b(143).ok(),
+                    firmware: match (b(128), b(129), b(130)) {
+                        (Ok(a), Ok(c), Ok(d)) => Some(format!("{}.{}.{}", a, c, d)),
+                        _ => None,
+                    },
+                    board_id: w(140).ok().map(|v| format!("0x{:04X}", v)),
+                    default_on: b(139).ok().map(|v| v != 0),
+                    internal_resistance_mohm: w(145).ok().map(|v| v as u32),
+                    charge_current_max_ma: b(155).ok().map(|v| v as u32 * 100),
+                    driver_version: None,
+                }
+            }
+            Backend::Sim(sim) => {
+                BoardInfo { shutdown_percentage: Some(sim.shutdown_percentage), firmware: Some("sim".into()), ..Default::default() }
             }
         }
     }
@@ -142,7 +184,8 @@ impl Backend {
         }
     }
 
-    pub fn read(&mut self, cfg: &UpsConfig) -> io::Result<UpsStatus> {
+    /// One reading; the slow values come from `info` (see [`BoardInfo`]).
+    pub fn read(&mut self, cfg: &UpsConfig, info: &BoardInfo) -> io::Result<UpsStatus> {
         let mut s = match self {
             Backend::Sysfs(p) => {
                 let n = |a: &str| read_i64(p.join(a)).ok_or_else(|| io::Error::other(format!("cannot read {}", a)));
@@ -167,20 +210,12 @@ impl Backend {
                     on_battery,
                     input_present: n("is_input_plugged_in")? != 0,
                     charging,
-                    board_shutdown_percentage: read_i64(p.join("shutdown_percentage")).map(|v| v as u8),
-                    firmware: read_trim(p.join("firmware_version")).ok(),
-                    board_id: read_trim(p.join("board_id")).ok(),
-                    default_on: read_i64(p.join("default_on")).map(|v| v != 0),
-                    internal_resistance_mohm: read_i64(p.join("battery_internal_resistor")).map(|v| v as u32),
-                    charge_current_max_ma: None,
-                    driver_version: read_trim(p.join("driver_version")).ok(),
-                    runtime_secs: None,
+                    ..Default::default()
                 }
             }
             Backend::I2c { dev, .. } => {
                 let w = |r: u8| dev.read_word_data(r);
                 let b = |r: u8| dev.read_byte_data(r);
-                let fw = (b(128), b(129), b(130));
                 UpsStatus {
                     backend: "i2c",
                     input_mv: w(0)? as u32,
@@ -193,17 +228,7 @@ impl Backend {
                     on_battery: b(15)? == 1,
                     input_present: b(16)? != 0,
                     charging: b(18)? != 0,
-                    board_shutdown_percentage: b(143).ok(),
-                    firmware: match fw {
-                        (Ok(a), Ok(c), Ok(d)) => Some(format!("{}.{}.{}", a, c, d)),
-                        _ => None,
-                    },
-                    board_id: w(140).ok().map(|v| format!("0x{:04X}", v)),
-                    default_on: b(139).ok().map(|v| v != 0),
-                    internal_resistance_mohm: w(145).ok().map(|v| v as u32),
-                    charge_current_max_ma: b(155).ok().map(|v| v as u32 * 100),
-                    driver_version: None,
-                    runtime_secs: None,
+                    ..Default::default()
                 }
             }
             Backend::Sim(sim) => {
@@ -224,12 +249,17 @@ impl Backend {
                     on_battery: !sim.vbus,
                     input_present: sim.vbus,
                     charging: sim.vbus && sim.percent < 100.0,
-                    board_shutdown_percentage: Some(cfg.shutdown_percentage),
-                    firmware: Some("sim".into()),
                     ..Default::default()
                 }
             }
         };
+        s.board_shutdown_percentage = info.shutdown_percentage;
+        s.firmware = info.firmware.clone();
+        s.board_id = info.board_id.clone();
+        s.default_on = info.default_on;
+        s.internal_resistance_mohm = info.internal_resistance_mohm;
+        s.charge_current_max_ma = info.charge_current_max_ma;
+        s.driver_version = info.driver_version.clone();
         s.runtime_secs =
             if s.on_battery { estimate_runtime(s.percent, cfg.shutdown_percentage, cfg.capacity_mah, s.battery_ma) } else { None };
         Ok(s)
@@ -268,7 +298,10 @@ impl Backend {
         match self {
             Backend::Sysfs(p) => write_sysfs(p.join("shutdown_percentage"), &pct.to_string()),
             Backend::I2c { dev, .. } => dev.write_byte_data(9, pct),
-            Backend::Sim(_) => Ok(()),
+            Backend::Sim(sim) => {
+                sim.shutdown_percentage = pct;
+                Ok(())
+            }
         }
     }
 
@@ -441,9 +474,15 @@ impl Monitor {
         // still shows as present.
         let draining = outage || s.on_battery;
         let warn_at = cfg.shutdown_percentage.saturating_add(10);
-        if draining && s.percent <= warn_at && !self.low_sent {
-            out.push("ups.low_battery");
-            self.low_sent = true;
+        if draining && s.percent <= warn_at {
+            if !self.low_sent {
+                out.push("ups.low_battery");
+                self.low_sent = true;
+            }
+        } else if s.percent >= warn_at.saturating_add(5) || (!draining && s.charging) {
+            // Charging again, or well above the warning level: warn again
+            // when it next runs low, even without a debounced restore.
+            self.low_sent = false;
         }
 
         // Critical: at or below the threshold while running on battery.
@@ -651,6 +690,25 @@ mod tests {
         assert!(m.update(&weak(9), 0, &cfg, at(30)).is_empty());
         // Still critical a minute later (the shutdown was refused): again.
         assert_eq!(m.update(&weak(8), 0, &cfg, at(63)), vec!["ups.critical_battery"]);
+    }
+
+    #[test]
+    fn low_battery_warns_again_after_recovery() {
+        let cfg = UpsConfig { shutdown_percentage: 10, confirm_samples: 3, ..Default::default() };
+        let mut m = Monitor::new();
+        let t = Instant::now();
+        // On battery with the input still shown as present (weak supply).
+        let weak = |pct: u8| UpsStatus { input_present: true, on_battery: true, percent: pct, battery_ma: -800, ..Default::default() };
+        assert!(m.update(&weak(25), 0, &cfg, t).is_empty());
+        assert_eq!(m.update(&weak(20), 0, &cfg, t), vec!["ups.low_battery"]);
+        assert!(m.update(&weak(19), 0, &cfg, t).is_empty(), "once");
+        // Charging again, without a debounced power_restored event.
+        let charging = UpsStatus { input_present: true, charging: true, percent: 21, battery_ma: 500, ..Default::default() };
+        assert!(m.update(&charging, 0, &cfg, t).is_empty());
+        assert_eq!(m.update(&weak(20), 0, &cfg, t), vec!["ups.low_battery"]);
+        // Above the warning level by the hysteresis also re-arms.
+        assert!(m.update(&weak(25), 0, &cfg, t).is_empty());
+        assert_eq!(m.update(&weak(20), 0, &cfg, t), vec!["ups.low_battery"]);
     }
 
     #[test]

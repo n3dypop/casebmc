@@ -7,8 +7,9 @@
 
 use crate::daemon::Shared;
 use crate::ups::UpsStatus;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,7 +31,7 @@ pub fn run(sh: Arc<Shared>) {
     };
     log::info!("NUT server on {} (UPS `{}`)", cfg.nut.listen, cfg.nut.ups_name);
     let _ = listener.set_nonblocking(true);
-    let slots = crate::util::Slots::new(16);
+    let slots = crate::sync::Slots::new(16);
     while !sh.stopping() {
         match listener.accept() {
             Ok((s, peer)) => {
@@ -45,7 +46,10 @@ pub fn run(sh: Arc<Shared>) {
                     client(&sh, s)
                 });
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(200)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                // Blocks until a client connects or the daemon stops.
+                let _ = crate::sync::poll_in(listener.as_raw_fd(), Duration::from_secs(300));
+            }
             Err(e) => {
                 log::warn!("NUT: {}", e);
                 std::thread::sleep(Duration::from_secs(1));
@@ -59,16 +63,16 @@ fn client(sh: &Shared, s: TcpStream) {
     let _ = s.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
     let Ok(mut w) = s.try_clone() else { return };
-    let mut r = BufReader::new(s.take(1 << 20));
+    let mut r = BufReader::new(s);
     let mut line = String::new();
-    while !sh.stopping() && matches!(r.read_line(&mut line), Ok(n) if n > 0) {
+    // NUT commands are short; a client sending longer lines is dropped.
+    while !sh.stopping() && matches!(crate::util::read_line_bounded(&mut r, &mut line, 4096), Ok(true)) {
         let cfg = sh.cfg();
         let ups = sh.ups.read().unwrap_or_else(|e| e.into_inner()).clone();
         let (out, close) = respond(line.trim(), &cfg.nut.ups_name, sh.model.name, ups.as_ref(), cfg.ups.shutdown_percentage);
         if w.write_all(out.as_bytes()).is_err() || close {
             return;
         }
-        line.clear();
     }
 }
 

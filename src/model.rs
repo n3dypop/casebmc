@@ -39,6 +39,33 @@ pub struct Model {
     pub defaults: &'static str,
 }
 
+/// The `[events]` table of the cases with an OLED and a power button; lines
+/// of the same table may follow it.
+macro_rules! button_events {
+    () => {
+        r#"
+[events]
+"service_down" = "oled_show_services"
+"button.click" = "oled_wake_next"
+"button.double_click" = "oled_prev"
+"button.long_press" = "oled_show_shutdown"
+"button.long_press_released" = "shutdown"
+"button.very_long_press" = "none"
+"#
+    };
+}
+
+/// `[events]` lines of the boards with a UPS: their shutdown requests.
+macro_rules! ups_shutdown_events {
+    () => {
+        r#""ups.critical_battery" = "shutdown_critical"
+"ups.board_shutdown_low_battery" = "shutdown_critical"
+"ups.board_shutdown_low_voltage" = "shutdown_critical"
+"ups.board_shutdown_button" = "shutdown"
+"#
+    };
+}
+
 const IR_OVERLAY: &str = "dtoverlay=gpio-ir,gpio_pin=13,gpio_pull=up,rc-map-name=rc-rc6-mce";
 
 pub static MODELS: &[Model] = &[
@@ -58,20 +85,7 @@ pub static MODELS: &[Model] = &[
             ups: false,
         },
         boot_config: &["dtparam=i2c_arm=on", "dtparam=spi=on", IR_OVERLAY, "gpio=6=op,dh"],
-        defaults: concat!(
-            "[fan]\ngpio_pin = 6\n",
-            "[rgb]\nled_count = 4\n",
-            r#"
-[events]
-"service_down" = "oled_show_services"
-"button.click" = "oled_wake_next"
-"button.double_click" = "oled_prev"
-"button.long_press" = "oled_show_shutdown"
-"button.long_press_released" = "shutdown"
-"button.very_long_press" = "none"
-"vibration" = "oled_wake"
-"#
-        ),
+        defaults: concat!("[fan]\ngpio_pin = 6\n", "[rgb]\nled_count = 4\n", button_events!(), "\"vibration\" = \"oled_wake\"\n"),
     },
     Model {
         id: "max",
@@ -92,16 +106,8 @@ pub static MODELS: &[Model] = &[
         defaults: concat!(
             "[fan]\ngpio_pin = 6\nled_pin = 5\n",
             "[rgb]\nled_count = 4\n",
-            r#"
-[events]
-"service_down" = "oled_show_services"
-"button.click" = "oled_wake_next"
-"button.double_click" = "oled_prev"
-"button.long_press" = "oled_show_shutdown"
-"button.long_press_released" = "shutdown"
-"button.very_long_press" = "none"
-"vibration" = "oled_wake"
-"#
+            button_events!(),
+            "\"vibration\" = \"oled_wake\"\n"
         ),
     },
     Model {
@@ -139,18 +145,7 @@ pub static MODELS: &[Model] = &[
             ups: false,
         },
         boot_config: &["dtparam=i2c_arm=on", "dtoverlay=dwc2,dr_mode=host", "dtoverlay=casebmc-hat-power"],
-        defaults: concat!(
-            "[rgb]\nenable = false\n",
-            r#"
-[events]
-"service_down" = "oled_show_services"
-"button.click" = "oled_wake_next"
-"button.double_click" = "oled_prev"
-"button.long_press" = "oled_show_shutdown"
-"button.long_press_released" = "shutdown"
-"button.very_long_press" = "none"
-"#
-        ),
+        defaults: concat!("[rgb]\nenable = false\n", button_events!()),
     },
     Model {
         id: "ups",
@@ -171,21 +166,9 @@ pub static MODELS: &[Model] = &[
         defaults: concat!(
             "[oled]\npages = [\"mix\", \"performance\", \"ips\", \"disk\", \"battery\", \"input\", \"rpi_power\"]\n",
             "[rgb]\nled_count = 23\n",
-            r#"
-[events]
-"service_down" = "oled_show_services"
-"button.click" = "oled_wake_next"
-"button.double_click" = "oled_prev"
-"button.long_press" = "oled_show_shutdown"
-"button.long_press_released" = "shutdown"
-"button.very_long_press" = "none"
-"ups.power_disconnected" = "oled_wake"
-"ups.power_restored" = "oled_wake"
-"ups.critical_battery" = "shutdown_critical"
-"ups.board_shutdown_low_battery" = "shutdown_critical"
-"ups.board_shutdown_low_voltage" = "shutdown_critical"
-"ups.board_shutdown_button" = "shutdown"
-"#
+            button_events!(),
+            "\"ups.power_disconnected\" = \"oled_wake\"\n\"ups.power_restored\" = \"oled_wake\"\n",
+            ups_shutdown_events!()
         ),
     },
     Model {
@@ -213,11 +196,8 @@ pub static MODELS: &[Model] = &[
 "button.double_click" = "none"
 "button.long_press" = "none"
 "button.long_press_released" = "shutdown"
-"ups.critical_battery" = "shutdown_critical"
-"ups.board_shutdown_low_battery" = "shutdown_critical"
-"ups.board_shutdown_low_voltage" = "shutdown_critical"
-"ups.board_shutdown_button" = "shutdown"
-"#
+"#,
+            ups_shutdown_events!()
         ),
     },
     Model {
@@ -239,15 +219,7 @@ pub static MODELS: &[Model] = &[
         defaults: concat!(
             "[rgb]\nled_count = 18\ncolor = \"#ff3dbe\"\nbrightness = 50\n",
             "position = [17, 16, 15, 14, 7, 6, 5, 4, 13, 12, 11, 10, 9, 8, 3, 2, 1, 0]\n",
-            r#"
-[events]
-"service_down" = "oled_show_services"
-"button.click" = "oled_wake_next"
-"button.double_click" = "oled_prev"
-"button.long_press" = "oled_show_shutdown"
-"button.long_press_released" = "shutdown"
-"button.very_long_press" = "none"
-"#
+            button_events!()
         ),
     },
 ];

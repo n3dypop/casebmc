@@ -1,7 +1,7 @@
 //! Events (things that happen) and actions (what casebmc does about them).
 //! The mapping between the two is the `[events]` table of the config.
 
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Event names accepted in `[events]`.
 pub const EVENTS: &[&str] = &[
@@ -93,8 +93,35 @@ impl Action {
         })
     }
 
+    /// The name in the TOML and in `casebmc action`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Action::None => "none",
+            Action::OledWake => "oled_wake",
+            Action::OledWakeNext => "oled_wake_next",
+            Action::OledNext => "oled_next",
+            Action::OledPrev => "oled_prev",
+            Action::OledShowShutdown => "oled_show_shutdown",
+            Action::OledOff => "oled_off",
+            Action::OledToggle => "oled_toggle",
+            Action::OledShowServices => "oled_show_services",
+            Action::RgbToggle => "rgb_toggle",
+            Action::Shutdown => "shutdown",
+            Action::ShutdownCritical => "shutdown_critical",
+            Action::Reboot => "reboot",
+        }
+    }
+
     pub fn is_power(self) -> bool {
         matches!(self, Action::Shutdown | Action::ShutdownCritical | Action::Reboot)
+    }
+}
+
+/// Accepts the names `parse` does: the upstream aliases, and "" for none.
+impl<'de> Deserialize<'de> for Action {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Action::parse(&s).ok_or_else(|| serde::de::Error::custom(format!("unknown action `{}` ({})", s, Action::NAMES.join(", "))))
     }
 }
 
@@ -151,7 +178,7 @@ mod tests {
     #[test]
     fn names_round_trip() {
         for n in Action::NAMES {
-            assert!(Action::parse(n).is_some(), "{}", n);
+            assert_eq!(Action::parse(n).map(Action::name), Some(*n));
         }
         assert_eq!(Action::parse("oled_wake_page_next"), Some(Action::OledWakeNext));
         assert_eq!(Action::parse("explode"), None);

@@ -9,6 +9,7 @@ use crate::daemon::Shared;
 use serde_json::json;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,14 +17,14 @@ pub fn run(sh: Arc<Shared>) {
     while !sh.stopping() {
         let cfg = sh.cfg();
         if !cfg.mqtt.enable {
-            crate::util::sleep_until_change(&sh.stop, Duration::from_secs(300));
+            crate::sync::sleep_until_change(&sh.stop, Duration::from_secs(300));
             continue;
         }
         match session(&sh, &cfg.mqtt) {
             Ok(()) => {}
             Err(e) => {
                 log::warn!("MQTT {}:{}: {}; retrying in 30 s", cfg.mqtt.host, cfg.mqtt.port, e);
-                crate::util::sleep_unless(&sh.stop, Duration::from_secs(30));
+                crate::sync::sleep_unless(&sh.stop, Duration::from_secs(30));
             }
         }
     }
@@ -112,20 +113,20 @@ impl Conn {
         self.send(&publish_packet(topic, payload.as_bytes(), retain))
     }
 
-    /// Reads and discards whatever the broker sent (PINGRESP); detects EOF.
-    fn drain(&mut self) -> io::Result<()> {
-        self.s.set_nonblocking(true)?;
+    /// Waits up to `timeout` for the broker; reads and discards what it
+    /// sent (PINGRESP) and detects a closed connection. Returns at once when
+    /// the daemon stops.
+    fn wait(&mut self, timeout: Duration) -> io::Result<()> {
+        if crate::sync::poll_in(self.s.as_raw_fd(), timeout)? == 0 {
+            return Ok(());
+        }
         let mut buf = [0u8; 256];
-        let r = loop {
-            match self.s.read(&mut buf) {
-                Ok(0) => break Err(io::Error::new(io::ErrorKind::ConnectionAborted, "broker closed the connection")),
-                Ok(_) => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break Ok(()),
-                Err(e) => break Err(e),
-            }
-        };
-        self.s.set_nonblocking(false)?;
-        r
+        match self.s.read(&mut buf) {
+            Ok(0) => Err(io::Error::new(io::ErrorKind::ConnectionAborted, "broker closed the connection")),
+            Ok(_) => Ok(()),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -159,6 +160,7 @@ fn session(sh: &Shared, m: &MqttConfig) -> io::Result<()> {
             c.publish(&topic, &body, true)?;
         }
     }
+    const KEEPALIVE: Duration = Duration::from_secs(30);
     let mut next = Instant::now();
     loop {
         if sh.stopping() {
@@ -167,12 +169,10 @@ fn session(sh: &Shared, m: &MqttConfig) -> io::Result<()> {
             return Ok(());
         }
         let cur = sh.cfg();
-        if cur.mqtt.host != m.host
-            || cur.mqtt.port != m.port
-            || cur.mqtt.username != m.username
-            || cur.mqtt.topic_prefix != m.topic_prefix
-            || !cur.mqtt.enable
-        {
+        // Any setting but the interval (read below) takes a new session.
+        let mut same = cur.mqtt.clone();
+        same.interval = m.interval;
+        if !cur.mqtt.enable || serde_json::to_value(&same).ok() != serde_json::to_value(m).ok() {
             let _ = c.publish(&avail, "offline", true);
             let _ = c.send(&[0xE0, 0x00]);
             return Ok(());
@@ -181,11 +181,13 @@ fn session(sh: &Shared, m: &MqttConfig) -> io::Result<()> {
             c.publish(&state, &state_json(sh).to_string(), false)?;
             next = Instant::now() + Duration::from_secs(cur.mqtt.interval.max(1));
         }
-        if c.last_send.elapsed() >= Duration::from_secs(30) {
+        if c.last_send.elapsed() >= KEEPALIVE {
             c.send(&[0xC0, 0x00])?;
         }
-        c.drain()?;
-        std::thread::sleep(Duration::from_millis(500));
+        // Until the next message, waking for the broker or a stop, and at
+        // least every 5 s to notice changed settings.
+        let due = next.min(c.last_send + KEEPALIVE).saturating_duration_since(Instant::now());
+        c.wait(due.min(Duration::from_secs(5)))?;
     }
 }
 

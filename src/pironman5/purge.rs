@@ -591,8 +591,8 @@ pub fn run(o: &Options) -> Result<Report, String> {
         return Err("run as root (sudo casebmc pironman5 purge ...)".into());
     }
     let stamp = {
-        let (t, d) = crate::oled::pages::local_time();
-        format!("{}-{}", d.replace('-', ""), t.replace(':', ""))
+        let now = crate::util::LocalTime::now();
+        format!("{}-{}", now.date().replace('-', ""), now.time().replace(':', ""))
     };
     let backup_dir = root.join(format!("var/backups/pironman5-purge-{}", stamp));
     let mut x = Purge { o, root, test, backup_dir, r: Report::default() };
@@ -670,7 +670,7 @@ pub fn run(o: &Options) -> Result<Report, String> {
         x.run(&["systemctl", "reset-failed"]);
     }
     if !test {
-        let procs = crate::daemon::pironman5_processes();
+        let procs = crate::pironman5::processes();
         if !procs.is_empty() {
             x.found(&format!("running processes: {}", procs.iter().take(3).cloned().collect::<Vec<_>>().join("; ")));
             if o.apply {
@@ -1237,12 +1237,7 @@ mod tests {
         let r0 = d.path();
         write(r0, "/usr/lib/modules/6.18.65+rpt-rpi-2712/dtb/overlays/sunfounder-pironman5.dtbo", "kernel");
         write(r0, "/usr/lib/modules/6.18.65+rpt-rpi-v8/dtb/overlays/sunfounder-pironman5.dtbo", "v8");
-        write(
-            r0,
-            "/proc/sys/kernel/osrelease",
-            "6.18.65+rpt-rpi-2712
-",
-        );
+        write(r0, "/proc/sys/kernel/osrelease", "6.18.65+rpt-rpi-2712\n");
         std::os::unix::fs::symlink("firmware/overlays", r0.join("boot/overlays")).unwrap();
         let rep = run(&Options { apply: true, root: Some(r0.into()), ..Default::default() }).unwrap();
         let boot = r0.join("boot/firmware/overlays/sunfounder-pironman5.dtbo");

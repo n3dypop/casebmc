@@ -1,6 +1,11 @@
 #!/bin/sh
 # site-install: run by site-push on the Pi, as root, with the directory it
 # unpacked: puts the case's settings in place. Not for direct use.
+#
+# Order: the images first (new and changed ones; the old ones stay), then
+# the settings, checked with `casebmc config check` (on failure everything
+# is put back), then `casebmc config reload`. Images no longer in site/oled/
+# are removed only after the reload worked.
 set -eu
 
 src=${1:?usage: site-install DIR}
@@ -10,34 +15,69 @@ oled=/etc/casebmc/oled
 [ -f "$src/casebmc.toml" ] || { echo "site-install: no casebmc.toml" >&2; exit 1; }
 install -d -m 755 /etc/casebmc/casebmc.d "$oled"
 
-if cmp -s "$src/casebmc.toml" "$dropin"; then
-    echo "$dropin: unchanged"
-else
-    backup=
-    if [ -f "$dropin" ]; then
-        backup=$(mktemp)
-        cp -p "$dropin" "$backup"
-    fi
-    install -m 644 "$src/casebmc.toml" "$dropin.new"
-    mv "$dropin.new" "$dropin"
-    if ! casebmc config check; then
-        if [ -n "$backup" ]; then mv "$backup" "$dropin"; else rm -f "$dropin"; fi
-        echo "site-install: the settings are not valid; nothing changed" >&2
-        exit 1
-    fi
-    [ -z "$backup" ] || rm -f "$backup"
-    echo "$dropin: updated"
-fi
+# What is replaced is kept here until the check passed.
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/old" "$work/added"
 
-# The images: the same files as site/oled/.
+restore() {
+    for f in "$work"/old/*; do
+        [ -f "$f" ] || continue
+        mv "$f" "$oled/$(basename "$f")"
+    done
+    for f in "$work"/added/*; do
+        [ -f "$f" ] || continue
+        rm -f "$oled/$(basename "$f")"
+    done
+    if [ -f "$work/dropin" ]; then
+        mv "$work/dropin" "$dropin"
+    elif [ -f "$work/dropin-added" ]; then
+        rm -f "$dropin"
+    fi
+}
+
+# 1. The images: new and changed files of site/oled/.
 for f in "$src"/oled/*; do
     [ -f "$f" ] || continue
     name=$(basename "$f")
-    if ! cmp -s "$f" "$oled/$name"; then
-        install -m 644 "$f" "$oled/$name"
-        echo "$oled/$name: updated"
+    cmp -s "$f" "$oled/$name" && continue
+    if [ -f "$oled/$name" ]; then
+        cp -p "$oled/$name" "$work/old/$name"
+    else
+        : > "$work/added/$name"
     fi
+    install -m 644 "$f" "$oled/$name.new"
+    mv "$oled/$name.new" "$oled/$name"
+    echo "$oled/$name: updated"
 done
+
+# 2. The settings.
+if cmp -s "$src/casebmc.toml" "$dropin"; then
+    echo "$dropin: unchanged"
+else
+    if [ -f "$dropin" ]; then
+        cp -p "$dropin" "$work/dropin"
+    else
+        : > "$work/dropin-added"
+    fi
+    install -m 644 "$src/casebmc.toml" "$dropin.new"
+    mv "$dropin.new" "$dropin"
+    echo "$dropin: updated"
+fi
+
+# 3. Check; put everything back when the result is not valid.
+if ! casebmc config check; then
+    restore
+    echo "site-install: the settings are not valid; nothing changed" >&2
+    exit 1
+fi
+
+# 4. casebmcd reads them. The old images stay until this worked.
+if ! casebmc config reload; then
+    echo "site-install: casebmcd did not reload; the files are in place, old images kept" >&2
+    exit 1
+fi
+
 for f in "$oled"/*; do
     [ -f "$f" ] || continue
     if [ ! -e "$src/oled/$(basename "$f")" ]; then
@@ -45,5 +85,3 @@ for f in "$oled"/*; do
         echo "$f: removed"
     fi
 done
-
-casebmc config reload

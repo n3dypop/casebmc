@@ -173,12 +173,24 @@ pub fn convert(json: &J, variant: Option<&str>) -> Migration {
 /// TOML text for the settings, with a header.
 pub fn render(m: &Migration, source: &str) -> String {
     let mut s = format!("# Imported from {} by `casebmc pironman5 migrate`.\n", source);
-    s.push_str("# Every setting with its default and a description: /usr/share/casebmc/examples/casebmc.toml\n");
+    s.push_str("# The common settings with their defaults and a description: /usr/share/casebmc/examples/casebmc.toml\n");
     if m.smtp_password.is_some() {
         s.push_str("# The SMTP password is not stored here: put it in /etc/casebmc/smtp-password (mode 0640, group casebmc).\n");
     }
     s.push_str(&toml::to_string_pretty(&m.settings).unwrap_or_default());
     s
+}
+
+/// Checks rendered text the way the daemon loads a config file: parsed,
+/// merged over the defaults of the model it names (generic for `auto`) and
+/// validated. The error lists every problem.
+pub fn check(text: &str) -> Result<(), String> {
+    let value: toml::Value = toml::from_str(text).map_err(|e| e.to_string())?;
+    let layers = crate::config::Layers::from_file(value);
+    let id = layers.requested_model();
+    let model =
+        if id == "auto" { &crate::model::GENERIC } else { crate::model::find(&id).ok_or_else(|| format!("unknown model `{}`", id))? };
+    layers.build(model.defaults).map(|_| ())
 }
 
 #[cfg(test)]
@@ -211,7 +223,7 @@ mod tests {
         assert_eq!(parsed["oled"]["rotation"].as_integer(), Some(0));
         assert_eq!(parsed["notify"]["email"]["security"].as_str(), Some("starttls"));
         // The result must be a valid casebmc config.
-        let layers = crate::config::Layers::from_file(T::Table(parsed));
-        layers.build(crate::model::find("max").unwrap().defaults).unwrap();
+        check(&text).unwrap();
+        assert!(check("model = \"max\"\n[oled]\nrotation = 90\n").is_err());
     }
 }

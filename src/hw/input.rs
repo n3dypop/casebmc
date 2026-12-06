@@ -68,7 +68,7 @@ impl InputDevice {
     /// Waits up to `timeout` and returns the key events that arrived.
     pub fn read_keys(&mut self, timeout: Duration) -> io::Result<Vec<KeyEvent>> {
         // Returns early at a stop, so the wait can be long.
-        let revents = crate::util::poll_in(self.file.as_raw_fd(), timeout)?;
+        let revents = crate::sync::poll_in(self.file.as_raw_fd(), timeout)?;
         if revents == 0 {
             return Ok(Vec::new());
         }

@@ -23,7 +23,7 @@ pub struct Check {
     pub fix: Option<String>,
 }
 
-fn c(name: &str, level: Level, detail: impl Into<String>, fix: Option<&str>) -> Check {
+pub(crate) fn c(name: &str, level: Level, detail: impl Into<String>, fix: Option<&str>) -> Check {
     Check { name: name.into(), level, detail: detail.into(), fix: fix.map(String::from) }
 }
 
@@ -167,19 +167,7 @@ pub fn run(paths: &Paths, socket: Option<&str>) -> Vec<Check> {
     }
 
     // pironman5 leftovers.
-    let procs = crate::daemon::pironman5_processes();
-    if !procs.is_empty() {
-        out.push(c(
-            "pironman5",
-            Level::Fail,
-            format!("running: {}", procs.join("; ")),
-            Some("sudo systemctl disable --now pironman5; sudo casebmc pironman5 purge"),
-        ));
-    } else if Path::new("/opt/pironman5").exists() || Path::new("/etc/systemd/system/pironman5.service").exists() {
-        out.push(c("pironman5", Level::Warn, "installed but not running", Some("sudo casebmc pironman5 purge (report), then --apply")));
-    } else {
-        out.push(c("pironman5", Level::Ok, "not installed", None));
-    }
+    out.push(crate::pironman5::doctor_check());
 
     // Boot configuration.
     match crate::bootcfg::find_config(root) {

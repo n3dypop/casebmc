@@ -1,6 +1,6 @@
 [package]
 name = "casebmc"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -58,7 +58,7 @@ unprivileged service and writes nothing to disk by default."""
 section = "admin"
 priority = "optional"
 depends = "$auto, systemd"
-recommends = "polkitd | policykit-1, device-tree-compiler"
+recommends = "polkitd | policykit-1"
 conf-files = ["/etc/casebmc/casebmc.toml"]
 maintainer-scripts = "packaging/debian/"
 assets = [
@@ -75,6 +75,7 @@ assets = [
     ["packaging/logind/50-casebmc-powerkey.conf", "usr/share/casebmc/examples/", "644"],
     ["packaging/casebmc.toml", "usr/share/casebmc/examples/", "644"],
     ["packaging/kernel/zz-casebmc", "etc/kernel/postinst.d/", "755"],
-    ["overlays/*.dts", "usr/share/casebmc/overlays/", "644"],
+    # The sources, and the .dtbo files the release workflow compiles.
+    ["overlays/*.dt*", "usr/share/casebmc/overlays/", "644"],
     ["README.md", "usr/share/doc/casebmc/", "644"],
 ]

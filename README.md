@@ -27,13 +27,19 @@ from scratch; it is not affiliated with SunFounder.
 - **Quiet on the SD card.** Nothing is written to disk by default: logs go to
   journald, history stays in memory, long-term data goes to Prometheus
   (`/metrics`) or an external InfluxDB.
-- **Closed by default.** The HTTP API is off; when on, it listens on
-  localhost and needs a token. MQTT and NUT are opt-in.
-- **Changes apply at once.** `casebmc config set` validates and applies a
-  setting without a restart, and keeps it in `/var/lib/casebmc/state.toml`.
+- **Closed by default.** The HTTP API is off. When on, it listens on
+  localhost; everything but the status page with its readings and history
+  (`http.status_page`, on by default) needs a token. MQTT and NUT are opt-in.
+- **Most changes apply at once.** `casebmc config set` validates and applies
+  a setting, and keeps it in `/var/lib/casebmc/state.toml`. The few settings
+  read only at start (`model`, `hardware.*`, `http.*`, `nut.*`,
+  `button.grab`, `button.device_name`, `oled.address`, `rgb.spi_hz`) are saved
+  too, and `config set`, `config unset` and `config reload` say when a restart
+  is needed.
 - **UPS events you can trust.** Input loss is debounced, low battery is
-  reported once per outage, the shutdown threshold is written to the board
-  at every start, and a power-failure test always reconnects the input.
+  reported once until the battery recovers, the shutdown threshold is
+  written to the board at every start, and a power-failure test always
+  reconnects the input.
 
 ## Supported hardware
 
@@ -86,6 +92,9 @@ sudo casebmc-update --version 0.1.0   # a given release, also an older one
 
 Each package also has a build provenance attestation:
 `gh attestation verify casebmc_*_arm64.deb --repo n3dypop/casebmc`.
+`SHA256SUMS` only shows that a download is complete and unchanged since it
+was listed, not who made it; the attestation shows that this repository's
+release workflow built it.
 
 Or build the package yourself (on the Pi, or any arm64 Linux):
 
@@ -123,7 +132,7 @@ not running. `button.grab = true` takes the key away from logind instead.
 
 ## Configuration
 
-`/etc/casebmc/casebmc.toml` lists every setting with its default, commented
+`/etc/casebmc/casebmc.toml` lists the common settings with their defaults, commented
 out. Layers, lowest first (later ones win):
 
 1. built-in defaults, then the model's defaults;
@@ -162,18 +171,20 @@ are ignored by git). Then
 scripts/site-push mypi        # SSH="ssh -i ~/.ssh/key" for other options
 ```
 
-copies them to the Pi: `site/casebmc.toml` becomes
-`/etc/casebmc/casebmc.d/50-site.toml` (checked with `casebmc config check`
-first; nothing changes when it is not valid), `/etc/casebmc/oled/` gets the
-same files as `site/oled/`, and casebmcd re-reads its settings.
+copies them to the Pi: new and changed images go to `/etc/casebmc/oled/`,
+`site/casebmc.toml` becomes `/etc/casebmc/casebmc.d/50-site.toml`, and the
+result is checked with `casebmc config check` (when it is not valid,
+everything is put back and nothing changes). Then casebmcd re-reads its
+settings, and only after that are images not in `site/oled/` removed.
 
 Secrets (SMTP and MQTT passwords, the API token, the InfluxDB token) live in
 their own files, mode 0640, owner root, group casebmc, or come from systemd
 credentials (`LoadCredential=`). Members of the casebmc group can read such
 files; to keep a secret from them, make the file `0600 root:root` and pass it
-with `LoadCredential=` in a drop-in for `casebmcd.service`. Secret files and
-the places secrets are sent to can only be changed in the config file, not
-with `casebmc config set` or the HTTP API.
+with `LoadCredential=` in a drop-in for `casebmcd.service`. The socket,
+secret files, the places secrets are sent to and the paths the daemon reads
+(`services.dirs`, `hardware.spi_device`) can only be changed in the config
+files, not with `casebmc config set` or the HTTP API.
 
 ### Events and actions
 
@@ -232,7 +243,8 @@ unknown name shows `--`. Formats: `.N` (N decimals), `int`, `pct`, `temp`
 `casebmc oled vars [filter]` lists the variables with their values: every
 reading under `system.`, `fan.` and `ups.` (lists by index and by name, such
 as `system.disks.nvme0n1.percent`), the watched services under `services.`
-(a service's own values as `services.list.NAME.values.KEY`, see below),
+(by name only, as their order changes: `services.list.NAME.state`, and a
+service's own values as `services.list.NAME.values.KEY`, see below),
 plus `hostname`, `time`, `time_s`, `date`, `weekday`, `ip`, `temp`, `temp_unit`, `blink`. Scripts can add
 `user.NAME` values with `casebmc oled var set NAME VALUE` (kept in memory
 until the daemon restarts). `casebmc oled preview NAME` draws any page as
@@ -244,10 +256,17 @@ casebmc can show the state of services that other programs watch, such as
 containers or system units: a health checker writes one small JSON file per
 service, and casebmc reads them. casebmc never checks a service itself.
 
-```sh
-casebmc config set services.dirs '["/run/my-monitor"]'
-casebmc config set oled.pages '["mix", "services", "disk"]'
+```toml
+# /etc/casebmc/casebmc.d/60-services.toml (a path: config files only)
+[services]
+dirs = ["/run/my-monitor"]
+
+[oled]
+pages = ["mix", "services", "disk"]
 ```
+
+[casebmc-server](https://github.com/n3dypop/casebmc-server) is one program
+that writes such files, for container stacks.
 
 Each file is `<dir>/<name>.json`, where the name is 1-32 of a-z, 0-9, `_`
 and `-`:
@@ -315,11 +334,14 @@ Add `--json` for machine-readable output.
 
 - **Prometheus**: `GET /metrics` (`casebmc_*` metrics) when `http.enable`.
 - **HTTP API**: `GET /api/v1/status|events|history|config`,
-  `POST /api/v1/request` with the same JSON requests as the socket. Needs
-  `Authorization: Bearer <token>`, except status and history while
-  `http.status_page` is on; changes also need `http.allow_control` (off by
-  default). Sockets, secret files and where secrets are sent (mail server,
-  webhook, MQTT, InfluxDB) can only be changed in the config file.
+  `GET /api/v1/oled`, `POST /api/v1/request` with the same JSON requests as
+  the socket. Needs `Authorization: Bearer <token>`, except status and
+  history while `http.status_page` is on; changes also need
+  `http.allow_control` (off by default). Sockets, secret files, where
+  secrets are sent (mail server, webhook, MQTT, InfluxDB) and paths the
+  daemon reads can only be changed in the config files. The server sets no
+  read timeout on connections: keep `http.listen` on localhost, or put a
+  reverse proxy (with TLS and request timeouts) in front of it.
 - **Status page**: `GET /`: readings, history charts with CSV download and,
   with the token and `http.allow_control`, settings and actions (reboot,
   shutdown, LEDs, display). Also used by `casebmc kiosk`.
@@ -384,12 +406,18 @@ Add `--json` for machine-readable output.
 
 ```sh
 cargo test
-cargo run --bin casebmcd -- --simulate --config ./dev.toml --state ./state.toml --socket /tmp/casebmc.sock
+mkdir -p dev.d
+cargo run --bin casebmcd -- --simulate --config ./dev.toml --state ./state.toml \
+    --vendor-dir ./dev.d --socket /tmp/casebmc.sock
 cargo run --bin casebmc -- --socket /tmp/casebmc.sock status
+cargo run --bin casebmc -- --config ./dev.toml --vendor-dir ./dev.d config check
 ```
 
 `--simulate` needs no hardware: temperature and UPS are simulated and
-nothing is powered off.
+nothing is powered off. `--vendor-dir` replaces
+`/usr/lib/casebmc/casebmc.d`, so the installed package's drop-ins stay out of
+a development run; drop-ins beside the config file (`./casebmc.d/` here) are
+read as usual.
 
 Releases: set `version` in Cargo.toml and push the tag `v` + that version
 (`v0.2.0`, or `v0.2.0-rc.1` for a pre-release). The release workflow runs

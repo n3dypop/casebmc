@@ -228,14 +228,13 @@ pub enum UiCmd {
 }
 
 /// Page selection, sleep and the shutdown screen. Pure state; the daemon
-/// owns the display and calls [`Ui::render`].
+/// owns the display and draws the page this selects.
 pub struct Ui {
     pub page: usize,
     pub awake: bool,
     pub last_input: Instant,
     pub page_shown_at: Instant,
     pub shutdown_since: Option<Instant>,
-    pub started: Instant,
 }
 
 impl Default for Ui {
@@ -247,7 +246,7 @@ impl Default for Ui {
 impl Ui {
     pub fn new() -> Ui {
         let now = Instant::now();
-        Ui { page: 0, awake: true, last_input: now, page_shown_at: now, shutdown_since: None, started: now }
+        Ui { page: 0, awake: true, last_input: now, page_shown_at: now, shutdown_since: None }
     }
 
     pub fn handle(&mut self, cmd: UiCmd, n_pages: usize) {

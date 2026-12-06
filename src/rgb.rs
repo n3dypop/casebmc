@@ -1,7 +1,7 @@
 //! RGB LEDs: WS2812 strips driven through SPI (effects computed here) and
 //! the UPS board's LEDs, whose CH32V003 controller runs the effects itself.
 
-use crate::config::{RgbConfig, RgbQuality};
+use crate::config::{RgbConfig, RgbQuality, RgbStyle};
 use crate::hw::i2c::I2c;
 use crate::hw::spi::Spi;
 use std::io;
@@ -12,9 +12,14 @@ pub struct Rgb(pub u8, pub u8, pub u8);
 
 /// sRGB (what a color picker on a screen shows) to linear light, 0-255.
 fn srgb_to_linear(c: u8) -> u8 {
-    let v = c as f64 / 255.0;
-    let l = if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
-    (l * 255.0).round() as u8
+    static TABLE: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let v = i as f64 / 255.0;
+            let l = if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            (l * 255.0).round() as u8
+        })
+    })[c as usize]
 }
 
 impl Rgb {
@@ -84,35 +89,33 @@ pub fn frame(cfg: &RgbConfig, t: f64, status: Option<Status>) -> Vec<Rgb> {
         };
         logical.fill(color.scale(bright));
     } else {
-        match cfg.style.as_str() {
-            "solid" => logical.fill(base.scale(bright)),
-            "breathing" => {
+        match cfg.style {
+            RgbStyle::Solid => logical.fill(base.scale(bright)),
+            RgbStyle::Breathing => {
                 let period = 6.0 - 5.0 * speed;
                 let phase = (t / period).fract();
                 let level = if phase < 0.5 { phase * 2.0 } else { 2.0 - phase * 2.0 };
                 logical.fill(base.scale(bright * level));
             }
-            "flow" | "flow_reverse" => {
-                let step = 0.5 - 0.4 * speed;
-                let mut i = (t / step) as usize % n;
-                if cfg.style == "flow_reverse" {
+            RgbStyle::Flow | RgbStyle::FlowReverse => {
+                let mut i = (t / flow_step(cfg)) as usize % n;
+                if cfg.style == RgbStyle::FlowReverse {
                     i = n - 1 - i;
                 }
                 logical[i] = base.scale(bright);
             }
-            "rainbow" | "rainbow_reverse" => {
+            RgbStyle::Rainbow | RgbStyle::RainbowReverse => {
                 let offset = t * (20.0 + 340.0 * speed);
                 for (i, px) in logical.iter_mut().enumerate() {
                     let pos = i as f64 * 360.0 / n as f64;
-                    let h = if cfg.style == "rainbow" { pos + offset } else { pos - offset };
+                    let h = if cfg.style == RgbStyle::Rainbow { pos + offset } else { pos - offset };
                     *px = hsv(h, 1.0, bright);
                 }
             }
-            "hue_cycle" => {
+            RgbStyle::HueCycle => {
                 let offset = t * (20.0 + 340.0 * speed);
                 logical.fill(hsv(offset, 1.0, bright));
             }
-            _ => logical.fill(base.scale(bright)),
         }
     }
 
@@ -129,15 +132,26 @@ pub fn frame(cfg: &RgbConfig, t: f64, status: Option<Status>) -> Vec<Rgb> {
     physical
 }
 
-/// Time between frames for a style.
-pub fn frame_interval(style: &str, status_mode: bool, quality: RgbQuality) -> Duration {
-    if style == "solid" && !status_mode {
-        Duration::from_secs(1)
-    } else if quality == RgbQuality::High {
-        Duration::from_millis(30)
-    } else {
-        Duration::from_millis(66)
+/// How long the frame at `t` (seconds) stays right: None while the output
+/// only changes with the settings (solid color), else the time to the next
+/// frame. Status mode follows the temperature and blinks at 1 Hz; flow moves
+/// one LED per step; the other effects run at the rate `quality` sets.
+pub fn frame_wait(cfg: &RgbConfig, t: f64) -> Option<Duration> {
+    let until_next = |step: f64| Duration::from_secs_f64((step - t.rem_euclid(step)).max(0.001));
+    if cfg.status_mode {
+        return Some(until_next(0.5));
     }
+    match cfg.style {
+        RgbStyle::Solid => None,
+        RgbStyle::Flow | RgbStyle::FlowReverse => Some(until_next(flow_step(cfg))),
+        _ if cfg.quality == RgbQuality::High => Some(Duration::from_millis(30)),
+        _ => Some(Duration::from_millis(66)),
+    }
+}
+
+/// Seconds per LED for the flow effects.
+fn flow_step(cfg: &RgbConfig) -> f64 {
+    0.5 - 0.4 * (cfg.speed as f64 / 100.0)
 }
 
 /// WS2812 bit stream for SPI: each data bit becomes 3 SPI bits (1 -> 110,
@@ -186,19 +200,18 @@ pub struct I2cRgb {
 pub const I2C_RGB_ADDR: u16 = 0x6A;
 pub const I2C_RGB_MAX_LEDS: u32 = 23;
 
-pub fn i2c_mode(style: &str, enable: bool) -> u8 {
+pub fn i2c_mode(style: RgbStyle, enable: bool) -> u8 {
     if !enable {
         return 0;
     }
     match style {
-        "solid" => 1,
-        "breathing" => 2,
-        "flow" => 3,
-        "flow_reverse" => 4,
-        "rainbow" => 5,
-        "rainbow_reverse" => 6,
-        "hue_cycle" => 7,
-        _ => 1,
+        RgbStyle::Solid => 1,
+        RgbStyle::Breathing => 2,
+        RgbStyle::Flow => 3,
+        RgbStyle::FlowReverse => 4,
+        RgbStyle::Rainbow => 5,
+        RgbStyle::RainbowReverse => 6,
+        RgbStyle::HueCycle => 7,
     }
 }
 
@@ -215,7 +228,7 @@ impl I2cRgb {
             None => crate::util::parse_color(&cfg.color).unwrap_or((0, 0, 255)),
         };
         let enable = force_on.unwrap_or(cfg.enable);
-        let style = if color.is_some() { "solid" } else { cfg.style.as_str() };
+        let style = if color.is_some() { RgbStyle::Solid } else { cfg.style };
         let regs =
             [cfg.led_count.min(I2C_RGB_MAX_LEDS) as u8, r, g, b, cfg.brightness.min(100), cfg.speed.min(100), i2c_mode(style, enable)];
         if self.last == Some(regs) {
@@ -241,8 +254,8 @@ impl I2cRgb {
 mod tests {
     use super::*;
 
-    fn cfg(style: &str) -> RgbConfig {
-        RgbConfig { style: style.into(), color: "#ff0000".into(), led_count: 4, ..Default::default() }
+    fn cfg(style: RgbStyle) -> RgbConfig {
+        RgbConfig { style, color: "#ff0000".into(), led_count: 4, ..Default::default() }
     }
 
     #[test]
@@ -266,19 +279,19 @@ mod tests {
 
     #[test]
     fn effects() {
-        assert_eq!(frame(&cfg("solid"), 0.0, None), vec![Rgb(255, 0, 0); 4]);
-        let f = frame(&cfg("flow"), 0.0, None);
+        assert_eq!(frame(&cfg(RgbStyle::Solid), 0.0, None), vec![Rgb(255, 0, 0); 4]);
+        let f = frame(&cfg(RgbStyle::Flow), 0.0, None);
         assert_eq!(f.iter().filter(|p| **p != Rgb::default()).count(), 1);
-        let b0 = frame(&cfg("breathing"), 0.0, None)[0];
+        let b0 = frame(&cfg(RgbStyle::Breathing), 0.0, None)[0];
         assert_eq!(b0, Rgb(0, 0, 0));
-        let mut c = cfg("solid");
+        let mut c = cfg(RgbStyle::Solid);
         c.brightness = 50;
         assert_eq!(frame(&c, 0.0, None)[0], Rgb(128, 0, 0));
     }
 
     #[test]
     fn position_map() {
-        let mut c = cfg("flow");
+        let mut c = cfg(RgbStyle::Flow);
         c.position = vec![3, 2, 1, 0];
         let f = frame(&c, 0.0, None);
         assert_ne!(f[3], Rgb::default());
@@ -286,31 +299,39 @@ mod tests {
 
     #[test]
     fn status_colors() {
-        let hot = frame(&cfg("solid"), 0.0, Some(Status { temperature: Some(90.0), alert: false }));
+        let hot = frame(&cfg(RgbStyle::Solid), 0.0, Some(Status { temperature: Some(90.0), alert: false }));
         assert_eq!(hot[0], Rgb(255, 0, 0));
-        let cool = frame(&cfg("solid"), 0.0, Some(Status { temperature: Some(30.0), alert: false }));
+        let cool = frame(&cfg(RgbStyle::Solid), 0.0, Some(Status { temperature: Some(30.0), alert: false }));
         assert_eq!(cool[0], Rgb(0, 0, 255));
     }
 
     #[test]
     fn modes() {
-        assert_eq!(i2c_mode("rainbow", true), 5);
-        assert_eq!(i2c_mode("rainbow", false), 0);
+        assert_eq!(i2c_mode(RgbStyle::Rainbow, true), 5);
+        assert_eq!(i2c_mode(RgbStyle::Rainbow, false), 0);
     }
 
     #[test]
-    fn quality_sets_the_frame_rate() {
+    fn each_style_sets_its_wait() {
         use crate::config::RgbQuality;
-        assert_eq!(frame_interval("breathing", false, RgbQuality::Eco), Duration::from_millis(66));
-        assert_eq!(frame_interval("breathing", false, RgbQuality::High), Duration::from_millis(30));
-        assert_eq!(frame_interval("solid", false, RgbQuality::High), Duration::from_secs(1));
-        assert_eq!(frame_interval("solid", true, RgbQuality::Eco), Duration::from_millis(66));
+        let mut c = cfg(RgbStyle::Breathing);
+        assert_eq!(frame_wait(&c, 0.0), Some(Duration::from_millis(66)));
+        c.quality = RgbQuality::High;
+        assert_eq!(frame_wait(&c, 0.0), Some(Duration::from_millis(30)));
+        assert_eq!(frame_wait(&cfg(RgbStyle::Solid), 0.0), None, "solid waits for a change");
+        let mut f = cfg(RgbStyle::Flow);
+        f.speed = 0; // 0.5 s per LED
+        let w = frame_wait(&f, 1.2).unwrap();
+        assert!((w.as_secs_f64() - 0.3).abs() < 1e-6, "{:?}", w);
+        let mut st = cfg(RgbStyle::Solid);
+        st.status_mode = true;
+        assert!((frame_wait(&st, 0.1).unwrap().as_secs_f64() - 0.4).abs() < 1e-6);
         assert_eq!(crate::config::RgbConfig::default().quality, RgbQuality::Eco);
     }
 
     #[test]
     fn gamma_keeps_pale_colors_colored() {
-        let mut c = cfg("solid");
+        let mut c = cfg(RgbStyle::Solid);
         c.color = "#c8a8ff".into();
         c.brightness = 20;
         // Without the conversion green is 66% of blue and the LEDs look white.
@@ -321,5 +342,6 @@ mod tests {
         assert_eq!(p, Rgb(29, 20, 51));
         assert_eq!(Rgb(255, 0, 0).linear(), Rgb(255, 0, 0));
         assert_eq!(Rgb(0x0a, 0x1a, 0xff).linear().hex(), "#0103ff");
+        assert_eq!(Rgb(128, 255, 0).linear(), Rgb(55, 255, 0));
     }
 }

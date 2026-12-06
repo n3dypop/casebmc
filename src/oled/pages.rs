@@ -239,22 +239,10 @@ pub fn rpi_power(f: &mut Frame, v: &View) {
     small(f, &watts(u.output_mv, u.output_ma as i32), 0, 46);
 }
 
-pub fn local_time() -> (String, String) {
-    let t = crate::util::unix_secs() as libc::time_t;
-    // SAFETY: zeroed tm is a valid out-parameter for localtime_r.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: t and tm are valid for the call.
-    unsafe { libc::localtime_r(&t, &mut tm) };
-    (
-        format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec),
-        format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday),
-    )
-}
-
 pub fn clock(f: &mut Frame, v: &View) {
-    let (time, date) = local_time();
-    text(f, &time, 64, 8, &FONT_10X20, Alignment::Center);
-    text(f, &date, 64, 32, &FONT_6X10, Alignment::Center);
+    let now = crate::util::LocalTime::now();
+    text(f, &now.time(), 64, 8, &FONT_10X20, Alignment::Center);
+    text(f, &now.date(), 64, 32, &FONT_6X10, Alignment::Center);
     text(f, v.hostname, 64, 50, &FONT_6X10, Alignment::Center);
 }
 

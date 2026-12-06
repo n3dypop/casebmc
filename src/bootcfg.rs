@@ -11,8 +11,9 @@ pub const BEGIN: &str = "# casebmc begin (managed by `casebmc bootcfg`)";
 pub const END: &str = "# casebmc end";
 
 pub const CONFIG_CANDIDATES: &[&str] = &["/boot/firmware/config.txt", "/boot/config.txt"];
-/// Overlay sources shipped by the package (`.dts`; a `.dtbo` there is used
-/// as it is).
+/// Overlays shipped by the package: the `.dts` sources and the `.dtbo`
+/// files the release build compiles from them (used as they are; without
+/// one, `dtc` compiles the source).
 pub const OVERLAY_SOURCE: &str = "/usr/share/casebmc/overlays";
 /// Overlays compiled by `casebmc bootcfg apply` (as root). Outside the
 /// daemon's own state directory: what lands on the boot partition must not

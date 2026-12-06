@@ -4,7 +4,7 @@
 use super::icons;
 use super::pages::{self, View};
 use super::Frame;
-use crate::config::{CustomPage, OledItem, TempUnit, OLED_FONTS};
+use crate::config::{CustomPage, OledAlign, OledFont, OledItem, TempUnit};
 use embedded_graphics::mono_font::iso_8859_1::{FONT_10X20, FONT_4X6, FONT_6X10, FONT_7X13_BOLD};
 use embedded_graphics::mono_font::MonoFont;
 use embedded_graphics::pixelcolor::BinaryColor;
@@ -12,9 +12,9 @@ use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::{Line, PrimitiveStyle, Rectangle};
 use embedded_graphics::text::Alignment;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 /// Variable name to value.
 pub type Vars = BTreeMap<String, Value>;
@@ -222,12 +222,16 @@ fn flatten(prefix: &str, v: &Value, out: &mut Vars) {
             }
         }
         Value::Array(a) => {
+            // Services by name only: their order changes as files come and go.
+            let by_index = prefix != "services.list";
             for (i, v) in a.iter().enumerate() {
-                let key = format!("{}.{}", prefix, i);
-                if !v.is_object() {
-                    out.insert(key.clone(), v.clone());
+                if by_index {
+                    let key = format!("{}.{}", prefix, i);
+                    if !v.is_object() {
+                        out.insert(key.clone(), v.clone());
+                    }
+                    flatten(&key, v, out);
                 }
-                flatten(&key, v, out);
                 // Interfaces and disks also by name: system.net.eth0.ipv4.0
                 if let Some(name) = v.get("name").and_then(|n| n.as_str()).filter(|n| is_var_name(n)) {
                     flatten(&format!("{}.{}", prefix, name), v, out);
@@ -235,33 +239,6 @@ fn flatten(prefix: &str, v: &Value, out: &mut Vars) {
             }
         }
         _ => {}
-    }
-}
-
-struct LocalTime {
-    hour: i32,
-    min: i32,
-    sec: i32,
-    year: i32,
-    mon: i32,
-    mday: i32,
-    wday: usize,
-}
-
-fn local_time() -> LocalTime {
-    let t = crate::util::unix_secs() as libc::time_t;
-    // SAFETY: zeroed tm is a valid out-parameter for localtime_r.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: t and tm are valid for the call.
-    unsafe { libc::localtime_r(&t, &mut tm) };
-    LocalTime {
-        hour: tm.tm_hour,
-        min: tm.tm_min,
-        sec: tm.tm_sec,
-        year: tm.tm_year + 1900,
-        mon: tm.tm_mon + 1,
-        mday: tm.tm_mday,
-        wday: tm.tm_wday.clamp(0, 6) as usize,
     }
 }
 
@@ -275,15 +252,26 @@ pub fn variables(v: &View, user: &BTreeMap<String, String>, blink: bool) -> Vars
             flatten(k, v, &mut out);
         }
     }
-    let t = local_time();
+    for (k, val) in specials(v, blink) {
+        out.insert(k.into(), val);
+    }
+    for (k, val) in user {
+        out.insert(format!("user.{}", k), json!(val));
+    }
+    out
+}
+
+/// The variables that are not readings: `hostname`, `time`, ...
+fn specials(v: &View, blink: bool) -> [(&'static str, Value); 9] {
+    let t = crate::util::LocalTime::now();
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     let ip = v.snap.net.iter().find_map(|n| n.ipv4.first().cloned());
     let temp = v.fan.temperature.or(v.snap.cpu_temperature);
-    for (k, val) in [
+    [
         ("hostname", json!(v.hostname)),
         ("time", json!(format!("{:02}:{:02}", t.hour, t.min))),
-        ("time_s", json!(format!("{:02}:{:02}:{:02}", t.hour, t.min, t.sec))),
-        ("date", json!(format!("{:04}-{:02}-{:02}", t.year, t.mon, t.mday))),
+        ("time_s", json!(t.time())),
+        ("date", json!(t.date())),
         ("weekday", json!(DAYS[t.wday])),
         ("ip", json!(ip)),
         ("temp", json!(temp)),
@@ -295,13 +283,74 @@ pub fn variables(v: &View, user: &BTreeMap<String, String>, blink: bool) -> Vars
             }),
         ),
         ("blink", json!(blink)),
-    ] {
-        out.insert(k.into(), val);
-    }
-    for (k, val) in user {
-        out.insert(format!("user.{}", k), json!(val));
+    ]
+}
+
+/// The variables in `names` only, with the values [`variables`] gives them:
+/// a page needs a few, and this skips flattening every reading each frame.
+pub fn lookup(v: &View, user: &BTreeMap<String, String>, blink: bool, names: &BTreeSet<String>) -> Vars {
+    let mut out = Vars::new();
+    let mut special: Option<[(&'static str, Value); 9]> = None;
+    let mut roots: BTreeMap<String, Value> = BTreeMap::new();
+    for name in names {
+        let value = if let Some(k) = name.strip_prefix("user.") {
+            user.get(k).map(|s| json!(s))
+        } else if let Some((root, rest)) = name.split_once('.') {
+            let tree = roots.entry(root.to_string()).or_insert_with(|| {
+                match root {
+                    "system" => serde_json::to_value(v.snap),
+                    "fan" => serde_json::to_value(v.fan),
+                    "ups" => serde_json::to_value(v.ups),
+                    "services" => serde_json::to_value(v.services),
+                    _ => Ok(Value::Null),
+                }
+                .unwrap_or_default()
+            });
+            match (root, rest.strip_prefix("list.")) {
+                // Services by name only, as in `flatten`.
+                ("services", Some(r)) => tree.get("list").and_then(|l| walk(l, r, false)),
+                _ => walk(tree, rest, true),
+            }
+            .cloned()
+        } else {
+            let sp = special.get_or_insert_with(|| specials(v, blink));
+            sp.iter().find(|(k, _)| *k == name.as_str()).map(|(_, val)| val.clone())
+        };
+        if let Some(val) = value {
+            out.insert(name.clone(), val);
+        }
     }
     out
+}
+
+/// Follows `path` (dot-separated) from `v` the way [`flatten`] names
+/// values: object keys, array indexes (when `by_index`) and the `name` of
+/// array elements. Objects themselves are not variables.
+fn walk<'a>(v: &'a Value, path: &str, by_index: bool) -> Option<&'a Value> {
+    let descend = |child: &'a Value, tail: Option<&str>| match tail {
+        None => (!child.is_object()).then_some(child),
+        Some(t) => walk(child, t, true),
+    };
+    let (head, tail) = match path.split_once('.') {
+        Some((h, t)) => (h, Some(t)),
+        None => (path, None),
+    };
+    match v {
+        Value::Object(m) => descend(m.get(head)?, tail),
+        Value::Array(a) => {
+            if by_index {
+                if let Some(found) = head.parse::<usize>().ok().and_then(|i| a.get(i)).and_then(|c| descend(c, tail)) {
+                    return Some(found);
+                }
+            }
+            // By name; a name may itself hold dots (eth0.100).
+            a.iter().find_map(|e| {
+                let n = e.get("name").and_then(|n| n.as_str()).filter(|n| is_var_name(n))?;
+                walk(e, path.strip_prefix(n)?.strip_prefix('.')?, true)
+            })
+        }
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -373,11 +422,20 @@ pub fn parse_pbm(d: &[u8]) -> Result<Bitmap, String> {
     Ok(Bitmap { w, h, bits })
 }
 
-/// Images by file name, read again when the file changes.
+/// Images by file name, read again when the file changes (looked at no
+/// more than every [`IMAGE_CHECK`]).
 pub struct Images {
     dir: PathBuf,
-    cache: HashMap<String, (Option<SystemTime>, Option<Bitmap>)>,
+    cache: HashMap<String, CachedImage>,
 }
+
+struct CachedImage {
+    mtime: Option<SystemTime>,
+    image: Option<Bitmap>,
+    checked: Instant,
+}
+
+const IMAGE_CHECK: Duration = Duration::from_secs(10);
 
 const MAX_IMAGE_BYTES: u64 = 64 * 1024;
 
@@ -405,10 +463,19 @@ impl Images {
     }
 
     fn get(&mut self, file: &str) -> Option<&Bitmap> {
+        if self.cache.get(file).is_some_and(|c| c.checked.elapsed() < IMAGE_CHECK) {
+            return self.cache.get(file).and_then(|c| c.image.as_ref());
+        }
         let path = self.dir.join(file);
         let meta = std::fs::metadata(&path).ok();
         let mtime = meta.as_ref().and_then(|m| m.modified().ok());
-        let fresh = self.cache.get(file).is_some_and(|(m, _)| *m == mtime);
+        let fresh = match self.cache.get_mut(file) {
+            Some(c) if c.mtime == mtime => {
+                c.checked = Instant::now();
+                true
+            }
+            _ => false,
+        };
         if !fresh {
             let image = match meta {
                 None => {
@@ -431,29 +498,29 @@ impl Images {
                     }
                 },
             };
-            self.cache.insert(file.into(), (mtime, image));
+            self.cache.insert(file.into(), CachedImage { mtime, image, checked: Instant::now() });
         }
-        self.cache.get(file).and_then(|(_, b)| b.as_ref())
+        self.cache.get(file).and_then(|c| c.image.as_ref())
     }
 }
 
 // ---------------------------------------------------------------------------
 // Items
 
-fn font(name: &str) -> &'static MonoFont<'static> {
-    match name {
-        "tiny" => &FONT_4X6,
-        "medium" => &FONT_7X13_BOLD,
-        "large" => &FONT_10X20,
-        _ => &FONT_6X10,
+fn font(f: OledFont) -> &'static MonoFont<'static> {
+    match f {
+        OledFont::Tiny => &FONT_4X6,
+        OledFont::Small => &FONT_6X10,
+        OledFont::Medium => &FONT_7X13_BOLD,
+        OledFont::Large => &FONT_10X20,
     }
 }
 
-fn align(name: &str) -> Alignment {
-    match name {
-        "center" => Alignment::Center,
-        "right" => Alignment::Right,
-        _ => Alignment::Left,
+fn align(a: OledAlign) -> Alignment {
+    match a {
+        OledAlign::Left => Alignment::Left,
+        OledAlign::Center => Alignment::Center,
+        OledAlign::Right => Alignment::Right,
     }
 }
 
@@ -462,19 +529,13 @@ pub fn check_item(item: &OledItem) -> Result<(), String> {
     let coord = |v: i32| if (-256..=512).contains(&v) { Ok(()) } else { Err(format!("coordinate {} is outside -256..512", v)) };
     let size = |v: u32| if (1..=256).contains(&v) { Ok(()) } else { Err(format!("size {} is outside 1..256", v)) };
     match item {
-        OledItem::Text { x, y, text, font, align } => {
+        OledItem::Text { x, y, text, .. } => {
             coord(*x)?;
             coord(*y)?;
             if text.len() > 256 {
                 return Err("text longer than 256 bytes".into());
             }
             parse(text)?;
-            if !OLED_FONTS.contains(&font.as_str()) {
-                return Err(format!("unknown font `{}` ({})", font, OLED_FONTS.join(", ")));
-            }
-            if !matches!(align.as_str(), "left" | "center" | "right") {
-                return Err(format!("unknown align `{}` (left, center, right)", align));
-            }
         }
         OledItem::Bar { x, y, w, h, value, min, max } => {
             coord(*x)?;
@@ -522,15 +583,62 @@ pub fn check_item(item: &OledItem) -> Result<(), String> {
     Ok(())
 }
 
+/// A custom page with its templates parsed and the variables it uses.
+struct PreparedPage {
+    items: Vec<OledItem>,
+    /// The parsed template of each `text` item (empty for the others).
+    texts: Vec<Vec<Part>>,
+    names: BTreeSet<String>,
+}
+
+/// The custom pages of one configuration, parsed once rather than for
+/// every frame.
+#[derive(Default)]
+pub struct Prepared {
+    pages: BTreeMap<String, PreparedPage>,
+}
+
+impl Prepared {
+    pub fn new(custom: &BTreeMap<String, CustomPage>) -> Prepared {
+        let pages = custom
+            .iter()
+            .map(|(name, page)| {
+                // A template that does not parse is shown as it is.
+                let texts: Vec<Vec<Part>> = page
+                    .items
+                    .iter()
+                    .map(|i| match i {
+                        OledItem::Text { text, .. } => parse(text).unwrap_or_else(|_| vec![Part::Lit(text.clone())]),
+                        _ => Vec::new(),
+                    })
+                    .collect();
+                let mut names = BTreeSet::new();
+                for (item, parts) in page.items.iter().zip(&texts) {
+                    if let OledItem::Bar { value, .. } = item {
+                        names.insert(value.clone());
+                    }
+                    for p in parts {
+                        if let Part::Var(n, _) = p {
+                            names.insert(n.clone());
+                        }
+                    }
+                }
+                (name.clone(), PreparedPage { items: page.items.clone(), texts, names })
+            })
+            .collect();
+        Prepared { pages }
+    }
+}
+
 /// Draws a custom page.
-pub fn render(f: &mut Frame, page: &CustomPage, vars: &Vars, unit: TempUnit, images: &mut Images) {
+fn render(f: &mut Frame, page: &PreparedPage, vars: &Vars, unit: TempUnit, images: &mut Images) {
     let on = BinaryColor::On;
-    for item in &page.items {
+    for (item, parts) in page.items.iter().zip(&page.texts) {
         match item {
-            OledItem::Text { x, y, text, font: fname, align: a } => {
-                let s = fill(text, vars, unit);
+            OledItem::Text { x, y, font: fname, align: a, .. } => {
+                let s = expand(parts, vars, unit);
                 if !s.is_empty() {
-                    pages::text(f, &s, *x, *y, font(fname), align(a));
+                    pages::text(f, &s, *x, *y, font(*fname), align(*a));
                 }
             }
             OledItem::Bar { x, y, w, h, value, min, max } => {
@@ -572,17 +680,41 @@ pub fn render(f: &mut Frame, page: &CustomPage, vars: &Vars, unit: TempUnit, ima
 
 /// What a page needs besides the readings.
 pub struct Extra<'a> {
-    pub custom: &'a BTreeMap<String, CustomPage>,
+    pub custom: &'a Prepared,
     pub user: &'a BTreeMap<String, String>,
     pub images: &'a mut Images,
 }
 
+/// What drawing keeps between frames: the images and the custom pages
+/// parsed for the configuration in use.
+pub struct Assets {
+    images: Images,
+    prepared: Prepared,
+    config: Option<std::sync::Arc<crate::config::Config>>,
+}
+
+impl Assets {
+    pub fn new(image_dir: PathBuf) -> Assets {
+        Assets { images: Images::new(image_dir), prepared: Prepared::default(), config: None }
+    }
+
+    /// The pages of `cfg` (parsed again only when the configuration changed)
+    /// with `user` variables and the images.
+    pub fn extra<'a>(&'a mut self, cfg: &std::sync::Arc<crate::config::Config>, user: &'a BTreeMap<String, String>) -> Extra<'a> {
+        if !self.config.as_ref().is_some_and(|c| std::sync::Arc::ptr_eq(c, cfg)) {
+            self.prepared = Prepared::new(&cfg.oled.custom);
+            self.config = Some(cfg.clone());
+        }
+        Extra { custom: &self.prepared, user, images: &mut self.images }
+    }
+}
+
 /// Draws a built-in or custom page.
 pub fn draw_page(f: &mut Frame, page: &str, v: &View, scroll: usize, blink: bool, extra: &mut Extra) {
-    match extra.custom.get(page) {
+    match extra.custom.pages.get(page) {
         Some(p) => {
             f.clear();
-            let vars = variables(v, extra.user, blink);
+            let vars = lookup(v, extra.user, blink, &p.names);
             render(f, p, &vars, v.unit, extra.images);
         }
         None => pages::render(f, page, v, scroll, blink),
@@ -647,7 +779,54 @@ mod tests {
         assert_eq!(v["services.list.dns.values.queries"], json!(1234));
         assert_eq!(v["services.list.dns.values.ip"], json!("100.64.0.1"));
         assert_eq!(v["services.list.dns.state"], json!("up"));
+        assert!(!v.contains_key("services.list.0.state"), "services by name only");
         assert_eq!(fill("{services.list.dns.values.queries} q", &v, TempUnit::C), "1234 q");
+    }
+
+    #[test]
+    fn lookup_matches_the_full_list() {
+        let svc = crate::services::parse("dns", "f", Ok(br#"{"state":"up","checked":10,"values":{"queries":12}}"#), None, 10, 60);
+        let services = crate::services::Services::from_list(vec![svc]);
+        let net = |name: &str, ip: &str| crate::sensors::NetIf {
+            name: name.into(),
+            kind: "wired",
+            up: true,
+            mac: None,
+            ipv4: vec![ip.into()],
+            ipv6: vec![],
+            rx_bytes: 1,
+            tx_bytes: 2,
+            rx_bps: 3.0,
+            tx_bps: 4.0,
+        };
+        let snap = crate::sensors::Snapshot {
+            cpu_percent: 12.5,
+            net: vec![net("eth0", "10.0.0.2"), net("eth0.100", "10.1.0.2")],
+            pressure: BTreeMap::from([("cpu_some_avg10".to_string(), 1.5)]),
+            ..Default::default()
+        };
+        let fan = crate::fan::FanStatus { rpm: Some(900), ..Default::default() };
+        let ups = crate::ups::UpsStatus { percent: 80, ..Default::default() };
+        let view =
+            View { snap: &snap, fan: &fan, ups: Some(&ups), unit: TempUnit::C, show_ipv6: false, hostname: "pi", services: &services };
+        let user = BTreeMap::from([("note".to_string(), "hi".to_string())]);
+        let all = variables(&view, &user, true);
+        for (k, val) in &all {
+            if matches!(k.as_str(), "time" | "time_s" | "date" | "weekday") {
+                continue; // the clock may tick between the two calls
+            }
+            let one = lookup(&view, &user, true, &BTreeSet::from([k.clone()]));
+            assert_eq!(one.get(k), Some(val), "{}", k);
+        }
+        let names: BTreeSet<String> = ["system.net.eth0.100.ipv4.0", "services.list.0.state", "fan", "nope.x", "system.net.0"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let some = lookup(&view, &user, true, &names);
+        assert_eq!(some.get("system.net.eth0.100.ipv4.0"), Some(&json!("10.1.0.2")));
+        for missing in ["services.list.0.state", "fan", "nope.x", "system.net.0"] {
+            assert!(!all.contains_key(missing) && !some.contains_key(missing), "{}", missing);
+        }
     }
 
     #[test]
@@ -683,7 +862,7 @@ mod tests {
         let fan = crate::fan::FanStatus::default();
         let v =
             View { snap: &snap, fan: &fan, ups: None, unit: TempUnit::C, show_ipv6: false, hostname: "pi", services: &Default::default() };
-        let custom = BTreeMap::from([("home".to_string(), page)]);
+        let custom = Prepared::new(&BTreeMap::from([("home".to_string(), page)]));
         let user = BTreeMap::new();
         let mut images = Images::new(PathBuf::from("/nonexistent"));
         let mut f = Frame::default();
@@ -701,7 +880,7 @@ mod tests {
         };
         assert!(bad(r#"items = [{ kind = "icon", x = 0, y = 0, name = "nope" }]"#));
         assert!(bad(r#"items = [{ kind = "text", x = 0, y = 0, text = "{a:zz}" }]"#));
-        assert!(bad(r#"items = [{ kind = "text", x = 0, y = 0, text = "a", font = "huge" }]"#));
+        assert!(toml::from_str::<CustomPage>(r#"items = [{ kind = "text", x = 0, y = 0, text = "a", font = "huge" }]"#).is_err());
         assert!(bad(r#"items = [{ kind = "rect", x = 0, y = 0, w = 100000, h = 1 }]"#));
         assert!(bad(r#"items = [{ kind = "image", x = 0, y = 0, file = "../etc/shadow" }]"#));
         assert!(bad(r#"items = [{ kind = "bar", x = 0, y = 0, w = 9, h = 9, value = "a", min = 5, max = 5 }]"#));

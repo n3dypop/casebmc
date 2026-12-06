@@ -126,14 +126,29 @@ pub fn percent_between(prev: (u64, u64), cur: (u64, u64)) -> f64 {
     }
 }
 
-pub fn parse_meminfo(text: &str) -> HashMap<String, u64> {
-    text.lines()
-        .filter_map(|l| {
-            let (k, rest) = l.split_once(':')?;
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            Some((k.to_string(), kb * 1024))
-        })
-        .collect()
+/// The lines of /proc/meminfo casebmc uses, in bytes.
+#[derive(Debug, Default, PartialEq)]
+pub struct Meminfo {
+    pub total: u64,
+    pub available: u64,
+    pub swap_total: u64,
+    pub swap_free: u64,
+}
+
+pub fn parse_meminfo(text: &str) -> Meminfo {
+    let mut m = Meminfo::default();
+    for l in text.lines() {
+        let Some((k, rest)) = l.split_once(':') else { continue };
+        let slot = match k {
+            "MemTotal" => &mut m.total,
+            "MemAvailable" => &mut m.available,
+            "SwapTotal" => &mut m.swap_total,
+            "SwapFree" => &mut m.swap_free,
+            _ => continue,
+        };
+        *slot = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1024;
+    }
+    m
 }
 
 pub fn parse_psi(kind: &str, text: &str, out: &mut BTreeMap<String, f64>) {
@@ -464,12 +479,72 @@ pub fn addresses() -> HashMap<String, (Vec<String>, Vec<String>)> {
 // ---------------------------------------------------------------------------
 // Collector: keeps the previous counters between readings.
 
+/// A network interface shown, with what rarely changes about it.
+struct Iface {
+    name: String,
+    kind: &'static str,
+    mac: Option<String>,
+}
+
+/// Readings that change rarely, read at the disk cadence (`disks.interval`)
+/// rather than every second.
+#[derive(Default)]
+struct Slow {
+    at: Option<Instant>,
+    freq_min_mhz: Option<f64>,
+    freq_max_mhz: Option<f64>,
+    pressure: BTreeMap<String, f64>,
+    addresses: HashMap<String, (Vec<String>, Vec<String>)>,
+    ifaces: Vec<Iface>,
+    disks: Vec<Disk>,
+}
+
+impl Slow {
+    fn read(cfg: &crate::config::Config, now: Instant) -> Slow {
+        let khz = |f: &str| read_i64(format!("/sys/devices/system/cpu/cpu0/cpufreq/{}", f)).map(|k| k as f64 / 1000.0);
+        let mut pressure = BTreeMap::new();
+        for kind in ["cpu", "memory", "io"] {
+            if let Ok(t) = fs::read_to_string(format!("/proc/pressure/{}", kind)) {
+                parse_psi(kind, &t, &mut pressure);
+            }
+        }
+        let mut names: Vec<String> = fs::read_dir("/sys/class/net")
+            .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        names.sort();
+        let mut ifaces = Vec::new();
+        for name in names {
+            let base = PathBuf::from("/sys/class/net").join(&name);
+            let has_device = base.join("device").exists();
+            if !is_shown_interface(&name, has_device, &cfg.network.include, &cfg.network.exclude) {
+                continue;
+            }
+            let kind = if base.join("wireless").exists() || base.join("phy80211").exists() {
+                "wireless"
+            } else if has_device {
+                "wired"
+            } else {
+                "other"
+            };
+            ifaces.push(Iface { kind, mac: read_trim(base.join("address")).ok(), name });
+        }
+        Slow {
+            at: Some(now),
+            freq_min_mhz: khz("scaling_min_freq"),
+            freq_max_mhz: khz("scaling_max_freq"),
+            pressure,
+            addresses: addresses(),
+            ifaces,
+            disks: read_disks(&cfg.disks.exclude),
+        }
+    }
+}
+
 pub struct Collector {
     prev_cpu: Vec<(u64, u64)>,
     prev_net: HashMap<String, (u64, u64)>,
     prev_time: Option<Instant>,
-    last_disks: Option<Instant>,
-    disks: Vec<Disk>,
+    slow: Slow,
 }
 
 impl Default for Collector {
@@ -480,13 +555,18 @@ impl Default for Collector {
 
 impl Collector {
     pub fn new() -> Self {
-        Collector { prev_cpu: Vec::new(), prev_net: HashMap::new(), prev_time: None, last_disks: None, disks: Vec::new() }
+        Collector { prev_cpu: Vec::new(), prev_net: HashMap::new(), prev_time: None, slow: Slow::default() }
     }
 
-    pub fn collect(&mut self, cfg: &crate::config::Config) -> Snapshot {
+    /// One reading. `cpu_temperature` is a CPU temperature just read
+    /// elsewhere (the fan loop), used instead of reading it again.
+    pub fn collect(&mut self, cfg: &crate::config::Config, cpu_temperature: Option<f64>) -> Snapshot {
         let now = Instant::now();
         let dt = self.prev_time.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(0.0);
         self.prev_time = Some(now);
+        if self.slow.at.is_none_or(|t| now.duration_since(t).as_secs() >= cfg.disks.interval) {
+            self.slow = Slow::read(cfg, now);
+        }
         let mut s = Snapshot { time: crate::util::unix_time(), ..Default::default() };
 
         let cpu = parse_cpu_stat(&fs::read_to_string("/proc/stat").unwrap_or_default());
@@ -502,21 +582,19 @@ impl Collector {
             s.cpu_count = cpu.len() - 1;
         }
         self.prev_cpu = cpu;
-        let khz = |f: &str| read_i64(format!("/sys/devices/system/cpu/cpu0/cpufreq/{}", f)).map(|k| k as f64 / 1000.0);
-        s.cpu_freq_mhz = khz("scaling_cur_freq");
-        s.cpu_freq_min_mhz = khz("scaling_min_freq");
-        s.cpu_freq_max_mhz = khz("scaling_max_freq");
-        s.cpu_temperature = cpu_temperature();
+        s.cpu_freq_mhz = read_i64("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq").map(|k| k as f64 / 1000.0);
+        s.cpu_freq_min_mhz = self.slow.freq_min_mhz;
+        s.cpu_freq_max_mhz = self.slow.freq_max_mhz;
+        s.cpu_temperature = cpu_temperature.or_else(self::cpu_temperature);
         s.nvme_temperature = nvme_temperature();
 
         let mem = parse_meminfo(&fs::read_to_string("/proc/meminfo").unwrap_or_default());
-        let g = |k: &str| mem.get(k).copied().unwrap_or(0);
-        s.memory_total = g("MemTotal");
-        s.memory_available = g("MemAvailable");
+        s.memory_total = mem.total;
+        s.memory_available = mem.available;
         s.memory_used = s.memory_total.saturating_sub(s.memory_available);
         s.memory_percent = if s.memory_total > 0 { s.memory_used as f64 / s.memory_total as f64 * 100.0 } else { 0.0 };
-        s.swap_total = g("SwapTotal");
-        s.swap_used = s.swap_total.saturating_sub(g("SwapFree"));
+        s.swap_total = mem.swap_total;
+        s.swap_used = s.swap_total.saturating_sub(mem.swap_free);
         s.swap_percent = if s.swap_total > 0 { s.swap_used as f64 / s.swap_total as f64 * 100.0 } else { 0.0 };
 
         if let Ok(l) = fs::read_to_string("/proc/loadavg") {
@@ -528,63 +606,39 @@ impl Collector {
         }
         s.uptime = fs::read_to_string("/proc/uptime").ok().and_then(|u| u.split_whitespace().next()?.parse().ok()).unwrap_or(0.0);
         s.boot_time = s.time - s.uptime;
-        for kind in ["cpu", "memory", "io"] {
-            if let Ok(t) = fs::read_to_string(format!("/proc/pressure/{}", kind)) {
-                parse_psi(kind, &t, &mut s.pressure);
-            }
-        }
+        s.pressure = self.slow.pressure.clone();
         s.throttle = throttle();
 
-        // Network
-        let addrs = addresses();
-        let mut names: Vec<String> = fs::read_dir("/sys/class/net")
-            .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
-            .unwrap_or_default();
-        names.sort();
+        // Network: the counters and link state now, the rest from `slow`.
         let mut prev_net = HashMap::new();
-        for name in names {
-            let base = PathBuf::from("/sys/class/net").join(&name);
-            if !is_shown_interface(&name, base.join("device").exists(), &cfg.network.include, &cfg.network.exclude) {
-                continue;
-            }
+        for iface in &self.slow.ifaces {
+            let name = &iface.name;
+            let base = PathBuf::from("/sys/class/net").join(name);
             let rx = read_i64(base.join("statistics/rx_bytes")).unwrap_or(0).max(0) as u64;
             let tx = read_i64(base.join("statistics/tx_bytes")).unwrap_or(0).max(0) as u64;
-            let (rx_bps, tx_bps) = match self.prev_net.get(&name) {
+            let (rx_bps, tx_bps) = match self.prev_net.get(name) {
                 Some(&(prx, ptx)) => (rate(prx, rx, dt), rate(ptx, tx, dt)),
                 None => (0.0, 0.0),
             };
             prev_net.insert(name.clone(), (rx, tx));
-            let kind = if base.join("wireless").exists() || base.join("phy80211").exists() {
-                "wireless"
-            } else if base.join("device").exists() {
-                "wired"
-            } else {
-                "other"
-            };
-            let (v4, v6) = addrs.get(&name).cloned().unwrap_or_default();
+            let (v4, v6) = self.slow.addresses.get(name).cloned().unwrap_or_default();
             s.net_rx_bps += rx_bps;
             s.net_tx_bps += tx_bps;
             s.net.push(NetIf {
                 up: read_trim(base.join("operstate")).map(|o| o == "up").unwrap_or(false),
-                mac: read_trim(base.join("address")).ok(),
+                mac: iface.mac.clone(),
                 ipv4: v4,
                 ipv6: v6,
                 rx_bytes: rx,
                 tx_bytes: tx,
                 rx_bps,
                 tx_bps,
-                kind,
-                name,
+                kind: iface.kind,
+                name: name.clone(),
             });
         }
         self.prev_net = prev_net;
-
-        let disk_due = self.last_disks.is_none_or(|t| now.duration_since(t).as_secs() >= cfg.disks.interval);
-        if disk_due {
-            self.disks = read_disks(&cfg.disks.exclude);
-            self.last_disks = Some(now);
-        }
-        s.disks = self.disks.clone();
+        s.disks = self.slow.disks.clone();
         s
     }
 }
@@ -604,9 +658,8 @@ mod tests {
 
     #[test]
     fn meminfo() {
-        let m = parse_meminfo("MemTotal:        8000 kB\nMemAvailable:    2000 kB\nHugePages_Total:       0\n");
-        assert_eq!(m["MemTotal"], 8000 * 1024);
-        assert_eq!(m["MemAvailable"], 2000 * 1024);
+        let m = parse_meminfo("MemTotal:        8000 kB\nMemAvailable:    2000 kB\nHugePages_Total:       0\nSwapFree: 10 kB\n");
+        assert_eq!(m, Meminfo { total: 8000 * 1024, available: 2000 * 1024, swap_total: 0, swap_free: 10 * 1024 });
     }
 
     #[test]
@@ -661,12 +714,15 @@ mod tests {
         assert!(!t.freq_capped);
     }
 
+    /// Reads the build machine's own /proc and /sys: it runs on any Linux
+    /// host (CI included) and checks only what every Linux system has.
     #[test]
     fn collects_on_this_machine() {
         let mut c = Collector::new();
         let cfg = crate::config::Config::default();
-        let _ = c.collect(&cfg);
-        let s = c.collect(&cfg);
+        let _ = c.collect(&cfg, None);
+        let s = c.collect(&cfg, Some(42.0));
+        assert_eq!(s.cpu_temperature, Some(42.0), "a temperature passed in is used");
         assert!(s.cpu_count > 0);
         assert!(s.memory_total > 0);
     }

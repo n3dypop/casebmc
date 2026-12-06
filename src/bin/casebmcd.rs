@@ -11,6 +11,9 @@ struct Args {
     /// Runtime state file (changes made with `casebmc config set`).
     #[arg(long, default_value = casebmc::config::DEFAULT_STATE_PATH)]
     state: PathBuf,
+    /// Drop-ins of other packages, read before the configuration file.
+    #[arg(long, default_value = casebmc::config::DEFAULT_VENDOR_DIR)]
+    vendor_dir: PathBuf,
     /// Control socket (overrides `api.socket`).
     #[arg(long)]
     socket: Option<String>,
@@ -28,7 +31,7 @@ struct Args {
 fn main() {
     let a = Args::parse();
     let opts = casebmc::daemon::Options {
-        paths: casebmc::config::Paths { config: a.config, state: a.state, ..Default::default() },
+        paths: casebmc::config::Paths { config: a.config, state: a.state, vendor: a.vendor_dir },
         simulate: a.simulate,
         model: a.model,
         socket: a.socket,

@@ -101,25 +101,12 @@ pub fn readings(
         crate::config::TempUnit::C => format!("{:.1} °C", c),
         crate::config::TempUnit::F => format!("{:.1} °F", crate::util::c_to_f(c)),
     };
-    let mut s = format!(
-        "
-Time: {}
-",
-        crate::util::local_datetime(crate::util::unix_secs())
-    );
+    use std::fmt::Write as _;
+    let mut s = format!("\nTime: {}\n", crate::util::local_datetime(crate::util::unix_secs()));
     if let Some(c) = snap.cpu_temperature {
-        s.push_str(&format!(
-            "CPU temperature: {}
-",
-            t(c)
-        ));
+        let _ = writeln!(s, "CPU temperature: {}", t(c));
     }
-    s.push_str(&format!(
-        "Fan: {}{}
-",
-        fan.level_name,
-        fan.rpm.map(|r| format!(", {} RPM", r)).unwrap_or_default()
-    ));
+    let _ = writeln!(s, "Fan: {}{}", fan.level_name, fan.rpm.map(|r| format!(", {} RPM", r)).unwrap_or_default());
     if let Some(u) = ups {
         let state = if u.charging {
             "charging"
@@ -128,24 +115,19 @@ Time: {}
         } else {
             "idle"
         };
-        s.push_str(&format!(
-            "Battery: {}%, {:.2} V, {:.2} A ({})
-External power: {}
-Shutdown at: {}%
-",
+        let _ = writeln!(
+            s,
+            "Battery: {}%, {:.2} V, {:.2} A ({})",
             u.percent,
             u.battery_mv as f64 / 1000.0,
             u.battery_ma as f64 / 1000.0,
-            state,
-            if u.input_present { format!("connected, {:.2} V", u.input_mv as f64 / 1000.0) } else { "disconnected".into() },
-            shutdown_percentage
-        ));
+            state
+        );
+        let input = if u.input_present { format!("connected, {:.2} V", u.input_mv as f64 / 1000.0) } else { "disconnected".into() };
+        let _ = writeln!(s, "External power: {}", input);
+        let _ = writeln!(s, "Shutdown at: {}%", shutdown_percentage);
         if let Some(r) = u.runtime_secs {
-            s.push_str(&format!(
-                "Estimated runtime: {}
-",
-                duration_text(r)
-            ));
+            let _ = writeln!(s, "Estimated runtime: {}", duration_text(r));
         }
     }
     s
@@ -158,7 +140,9 @@ pub struct Limiter {
 }
 
 impl Limiter {
-    pub fn allow(&mut self, cfg: &NotifyConfig, m: &Message, now: Instant) -> bool {
+    /// Whether `m` may go out now. Call [`Limiter::sent`] once it went out,
+    /// so that a failed delivery does not hold back the next try.
+    pub fn allow(&self, cfg: &NotifyConfig, m: &Message, now: Instant) -> bool {
         if m.force {
             return true;
         }
@@ -167,14 +151,15 @@ impl Limiter {
         }
         let min = Duration::from_secs(cfg.min_interval_secs);
         // Shutdown notices always go out: there is no later chance.
-        let critical = m.event.ends_with("_shutdown");
+        let critical = m.event == "shutdown" || m.event.ends_with("_shutdown");
         match self.last.get(&m.event) {
-            Some(t) if !critical && now.duration_since(*t) < min => false,
-            _ => {
-                self.last.insert(m.event.clone(), now);
-                true
-            }
+            Some(t) => critical || now.duration_since(*t) >= min,
+            None => true,
         }
+    }
+
+    pub fn sent(&mut self, m: &Message, now: Instant) {
+        self.last.insert(m.event.clone(), now);
     }
 }
 
@@ -217,7 +202,7 @@ pub fn send_email(_: &crate::config::EmailConfig, _: &Message) -> Result<(), Str
 
 pub fn send_webhook(cfg: &crate::config::WebhookConfig, m: &Message) -> Result<(), String> {
     let body = serde_json::to_string(m).map_err(|e| e.to_string())?;
-    crate::export::http_post(&cfg.url, &cfg.headers, "application/json", body.as_bytes(), cfg.timeout_secs)
+    crate::outbound::http_post(&cfg.url, &cfg.headers, "application/json", body.as_bytes(), cfg.timeout_secs)
 }
 
 /// Sends through every enabled channel; returns one line per channel.
@@ -245,7 +230,7 @@ pub type Sender = SyncSender<(Message, Option<std::sync::mpsc::Sender<Vec<String
 
 /// The sender thread body.
 pub fn run(
-    rx: Receiver<(Message, Option<std::sync::mpsc::Sender<Vec<String>>>)>,
+    rx: &Receiver<(Message, Option<std::sync::mpsc::Sender<Vec<String>>>)>,
     config: impl Fn() -> NotifyConfig,
     stop: &std::sync::atomic::AtomicBool,
 ) {
@@ -268,6 +253,9 @@ pub fn run(
                     continue;
                 }
                 let res = deliver(&cfg, &m);
+                if res.iter().any(|r| r.ends_with("sent")) {
+                    limiter.sent(&m, Instant::now());
+                }
                 for r in &res {
                     if r.ends_with("sent") {
                         log::info!("notification `{}`: {}", m.event, r);
@@ -300,11 +288,18 @@ mod tests {
         let t0 = Instant::now();
         let m = build("low_battery", "");
         assert!(l.allow(&cfg, &m, t0));
+        assert!(l.allow(&cfg, &m, t0 + Duration::from_secs(10)), "nothing was sent yet");
+        l.sent(&m, t0);
         assert!(!l.allow(&cfg, &m, t0 + Duration::from_secs(10)));
         assert!(l.allow(&cfg, &m, t0 + Duration::from_secs(601)));
         assert!(!l.allow(&cfg, &build("fan_stalled", ""), t0), "not in the list");
         let c = build("battery_critical_shutdown", "");
-        assert!(l.allow(&cfg, &c, t0) && l.allow(&cfg, &c, t0));
+        l.sent(&c, t0);
+        assert!(l.allow(&cfg, &c, t0));
+        let cfg = NotifyConfig { events: vec!["shutdown".into()], ..cfg };
+        let s = build("shutdown", "");
+        l.sent(&s, t0);
+        assert!(l.allow(&cfg, &s, t0), "a shutdown notice always goes out");
         let mut t = build("test", "");
         t.force = true;
         assert!(l.allow(&cfg, &t, t0));

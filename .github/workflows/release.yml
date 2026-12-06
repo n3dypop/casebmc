@@ -47,8 +47,9 @@ jobs:
           fi
           echo "DEB_VERSION=$(echo "$tag" | sed 's/-/~/')" >> "$GITHUB_ENV"
       - run: cargo test --locked
-      - name: Overlays compile
-        run: for f in overlays/*.dts; do dtc -@ -q -I dts -O dtb -o /dev/null "$f"; done
+      # Shipped compiled, so installing the overlays needs no dtc on the Pi.
+      - name: Overlays
+        run: for f in overlays/*.dts; do dtc -@ -q -I dts -O dtb -o "${f%.dts}.dtbo" "$f"; done
       - run: cargo install cargo-deb --version "$CARGO_DEB" --locked
       - name: Package
         run: |

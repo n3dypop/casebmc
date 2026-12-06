@@ -4,9 +4,10 @@
 #   scripts/site-push HOST
 #
 # site/casebmc.toml becomes /etc/casebmc/casebmc.d/50-site.toml and the files
-# of site/oled/ those of /etc/casebmc/oled/ (files not in site/oled/ are
-# removed there). The settings are checked first (`casebmc config check`);
-# when they are not valid nothing changes. Then casebmcd re-reads them.
+# of site/oled/ those of /etc/casebmc/oled/. The settings are checked
+# (`casebmc config check`) with the new images in place; when they are not
+# valid nothing changes. Then casebmcd re-reads them, and only after that
+# are images not in site/oled/ removed there.
 # sudo may ask for a password. SSH (default ssh) is the ssh command:
 #   SSH="ssh -i ~/.ssh/key" scripts/site-push pi.local
 set -eu

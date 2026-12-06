@@ -17,6 +17,7 @@
 //! files but the state, which is written atomically and only when something
 //! changes.
 
+use crate::events::Action;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -51,15 +52,14 @@ pub struct Config {
     pub vibration: VibrationConfig,
     pub ir: IrConfig,
     /// Event name -> action name. See `events.rs`.
-    pub events: BTreeMap<String, String>,
+    pub events: BTreeMap<String, Action>,
     pub ups: UpsConfig,
     pub power: PowerConfig,
     pub notify: NotifyConfig,
     pub alerts: AlertConfig,
     pub services: ServicesConfig,
-    /// `[server]` and `[host]` belong to other programs that share these
-    /// files (casebmc-server); casebmc keeps them as they are and does not
-    /// use them.
+    /// `[server]` and `[host]`: tables of settings files from casebmc 0.5
+    /// and older, ignored (accepted so that such files still load).
     #[serde(skip_serializing_if = "toml::Table::is_empty")]
     pub server: toml::Table,
     #[serde(skip_serializing_if = "toml::Table::is_empty")]
@@ -284,7 +284,29 @@ pub struct CustomPage {
     pub items: Vec<OledItem>,
 }
 
+/// The names `font` takes, as in the TOML.
 pub const OLED_FONTS: &[&str] = &["tiny", "small", "medium", "large"];
+
+/// tiny (4x6), small (6x10), medium (7x13 bold) or large (10x20).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OledFont {
+    Tiny,
+    #[default]
+    Small,
+    Medium,
+    Large,
+}
+
+/// Where `x` is on a text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OledAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
 
 /// One drawing step. Text is a template: `{name}` or `{name:format}` puts in
 /// a value (`casebmc oled vars` lists them).
@@ -296,11 +318,11 @@ pub enum OledItem {
         y: i32,
         text: String,
         /// tiny (4x6), small (6x10), medium (7x13 bold) or large (10x20).
-        #[serde(default = "default_font")]
-        font: String,
+        #[serde(default)]
+        font: OledFont,
         /// left, center or right: where `x` is on the text.
-        #[serde(default = "default_align")]
-        align: String,
+        #[serde(default)]
+        align: OledAlign,
     },
     /// A frame filled to `(value - min) / (max - min)`.
     Bar {
@@ -343,14 +365,6 @@ pub enum OledItem {
     },
 }
 
-fn default_font() -> String {
-    "small".into()
-}
-
-fn default_align() -> String {
-    "left".into()
-}
-
 fn default_bar_max() -> f64 {
     100.0
 }
@@ -378,13 +392,28 @@ impl Default for OledConfig {
     }
 }
 
+/// The names `rgb.style` takes, as in the TOML.
 pub const RGB_STYLES: &[&str] = &["solid", "breathing", "flow", "flow_reverse", "rainbow", "rainbow_reverse", "hue_cycle"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RgbStyle {
+    Solid,
+    Breathing,
+    /// One LED lit, moving along.
+    Flow,
+    FlowReverse,
+    Rainbow,
+    RainbowReverse,
+    /// All LEDs one color, going round the hues.
+    HueCycle,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct RgbConfig {
     pub enable: bool,
-    pub style: String,
+    pub style: RgbStyle,
     pub color: String,
     /// 0-100.
     pub brightness: u8,
@@ -417,7 +446,7 @@ impl Default for RgbConfig {
     fn default() -> Self {
         RgbConfig {
             enable: true,
-            style: "breathing".into(),
+            style: RgbStyle::Breathing,
             color: "#0a1aff".into(),
             brightness: 100,
             speed: 50,
@@ -478,7 +507,7 @@ pub struct IrConfig {
     /// evdev device name created by the gpio-ir overlay.
     pub device_name: String,
     /// Linux key name (`KEY_POWER`, `KEY_UP`...) or numeric code -> action.
-    pub keys: BTreeMap<String, String>,
+    pub keys: BTreeMap<String, Action>,
 }
 
 impl Default for IrConfig {
@@ -852,557 +881,15 @@ impl Default for InfluxConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Layering
+mod layers;
+mod validate;
 
-#[derive(Debug, Clone)]
-pub struct Paths {
-    pub config: PathBuf,
-    pub state: PathBuf,
-    /// Drop-ins of other packages.
-    pub vendor: PathBuf,
-}
-
-impl Default for Paths {
-    fn default() -> Self {
-        Paths { config: DEFAULT_CONFIG_PATH.into(), state: DEFAULT_STATE_PATH.into(), vendor: DEFAULT_VENDOR_DIR.into() }
-    }
-}
-
-impl Paths {
-    /// The administrator's drop-ins: `casebmc.d/` beside the config file.
-    pub fn dropin_dir(&self) -> PathBuf {
-        match self.config.parent() {
-            Some(p) => p.join("casebmc.d"),
-            None => PathBuf::from("casebmc.d"),
-        }
-    }
-}
-
-/// One file of the configuration, as read.
-#[derive(Debug, Clone)]
-pub struct Source {
-    /// The file's path.
-    pub name: String,
-    pub value: Value,
-}
-
-/// The raw layers, kept so that runtime changes can be applied and saved.
-#[derive(Debug, Clone)]
-pub struct Layers {
-    /// Every file below the runtime state, merged in order.
-    pub file: Value,
-    pub state: Value,
-    /// The files of `file`, lowest first.
-    pub sources: Vec<Source>,
-}
-
-/// At most this many drop-ins are read from each directory.
-pub const MAX_DROPINS: usize = 64;
-
-/// The `*.toml` files of a drop-in directory, by name (none if it is missing).
-pub fn dropins(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let rd = match std::fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("{}: {}", dir.display(), e)),
-    };
-    let mut files: Vec<PathBuf> = rd
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            let n = e.file_name();
-            let n = n.to_string_lossy();
-            !n.starts_with('.') && n.ends_with(".toml")
-        })
-        .map(|e| e.path())
-        .filter(|p| p.is_file())
-        .collect();
-    files.sort();
-    if files.len() > MAX_DROPINS {
-        return Err(format!("{}: more than {} drop-ins", dir.display(), MAX_DROPINS));
-    }
-    Ok(files)
-}
-
-/// The configuration files in the order they apply: vendor drop-ins (less
-/// those a site drop-in of the same name masks), the main file, site
-/// drop-ins. The runtime state comes after them.
-fn layer_files(paths: &Paths) -> Result<Vec<PathBuf>, String> {
-    let site = dropins(&paths.dropin_dir())?;
-    let mut files: Vec<PathBuf> =
-        dropins(&paths.vendor)?.into_iter().filter(|v| !site.iter().any(|s| s.file_name() == v.file_name())).collect();
-    files.push(paths.config.clone());
-    files.extend(site);
-    Ok(files)
-}
-
-/// Every leaf key set in a table (`oled.pages`, `rgb.color`), sorted.
-pub fn leaf_keys(v: &Value) -> Vec<String> {
-    fn walk(v: &Value, prefix: &str, out: &mut Vec<String>) {
-        match v {
-            Value::Table(t) => {
-                for (k, v) in t {
-                    let key = if prefix.is_empty() { k.clone() } else { format!("{}.{}", prefix, k) };
-                    walk(v, &key, out);
-                }
-            }
-            _ => out.push(prefix.to_string()),
-        }
-    }
-    let mut out = Vec::new();
-    walk(v, "", &mut out);
-    out.retain(|k| !k.is_empty());
-    out.sort();
-    out
-}
-
-impl Layers {
-    pub fn empty() -> Self {
-        Layers { file: Value::Table(Default::default()), state: Value::Table(Default::default()), sources: Vec::new() }
-    }
-
-    /// Layers made of one file (tests, migration).
-    pub fn from_file(file: Value) -> Self {
-        Layers { file, ..Layers::empty() }
-    }
-
-    pub fn load(paths: &Paths) -> Result<Layers, String> {
-        let mut sources = Vec::new();
-        let mut file = Value::Table(Default::default());
-        for f in layer_files(paths)? {
-            let value = load_toml(&f)?;
-            if !value.is_table() {
-                return Err(format!("{}: not a table", f.display()));
-            }
-            merge(&mut file, &value);
-            sources.push(Source { name: f.display().to_string(), value });
-        }
-        Ok(Layers { file, state: load_toml(&paths.state)?, sources })
-    }
-
-    /// The drop-ins in effect (every source but the main config file).
-    pub fn dropin_names(&self, paths: &Paths) -> Vec<String> {
-        let main = paths.config.display().to_string();
-        self.sources.iter().filter(|s| s.name != main).map(|s| s.name.clone()).collect()
-    }
-
-    /// Where `key` is set, lowest first: the model defaults, each file and
-    /// the runtime state. Empty: only the built-in default.
-    pub fn origins(&self, key: &str, model: &str, model_defaults: &str, state_name: &str) -> Vec<String> {
-        let mut out = Vec::new();
-        if toml::from_str::<Value>(model_defaults).is_ok_and(|v| get_path(&v, key).is_some()) {
-            out.push(format!("defaults of model {}", model));
-        }
-        for s in &self.sources {
-            if get_path(&s.value, key).is_some() {
-                out.push(s.name.clone());
-            }
-        }
-        if get_path(&self.state, key).is_some() {
-            out.push(state_name.to_string());
-        }
-        out
-    }
-
-    /// The model requested by the file or state layer (`auto` if none).
-    pub fn requested_model(&self) -> String {
-        for layer in [&self.state, &self.file] {
-            if let Some(Value::String(m)) = layer.get("model") {
-                return m.clone();
-            }
-        }
-        "auto".into()
-    }
-
-    /// Builds the effective config for `model_defaults` (TOML text).
-    pub fn build(&self, model_defaults: &str) -> Result<Config, String> {
-        let defaults: Value = toml::from_str(model_defaults).map_err(|e| format!("model defaults: {}", e))?;
-        let check = |layers: &[&Value]| -> Result<Config, String> {
-            let mut v = defaults.clone();
-            for l in layers {
-                merge(&mut v, l);
-            }
-            let cfg: Config = v.try_into().map_err(|e: toml::de::Error| e.to_string())?;
-            let errors = validate(&cfg);
-            if errors.is_empty() {
-                Ok(cfg)
-            } else {
-                Err(errors.join("; "))
-            }
-        };
-        check(&[&self.file, &self.state]).map_err(|e| {
-            // Name the files that are wrong on their own.
-            let mut bad: Vec<&str> = self.sources.iter().filter(|s| check(&[&s.value]).is_err()).map(|s| s.name.as_str()).collect();
-            if check(&[&self.state]).is_err() {
-                bad.push("the runtime state");
-            }
-            if bad.is_empty() {
-                e
-            } else {
-                format!("{} (in {})", e, bad.join(", "))
-            }
-        })
-    }
-
-    pub fn save_state(&self, path: &Path) -> std::io::Result<()> {
-        let text = toml::to_string_pretty(&self.state).map_err(std::io::Error::other)?;
-        let body = format!(
-            "# Runtime changes made with `casebmc config set` or the HTTP API.\n\
-             # They override {}. Remove a key with `casebmc config unset KEY`.\n{}",
-            DEFAULT_CONFIG_PATH, text
-        );
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        crate::util::atomic_write(path, body.as_bytes(), 0o640)
-    }
-}
-
-fn load_toml(path: &Path) -> Result<Value, String> {
-    match std::fs::read_to_string(path) {
-        Ok(s) => toml::from_str(&s).map_err(|e| format!("{}: {}", path.display(), e)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Table(Default::default())),
-        Err(e) => Err(format!("{}: {}", path.display(), e)),
-    }
-}
-
-/// Deep merge: tables merge key by key, everything else replaces.
-pub fn merge(base: &mut Value, over: &Value) {
-    match (base, over) {
-        (Value::Table(b), Value::Table(o)) => {
-            for (k, v) in o {
-                match b.get_mut(k) {
-                    Some(bv @ Value::Table(_)) if v.is_table() => merge(bv, v),
-                    _ => {
-                        b.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-        }
-        (b, o) => *b = o.clone(),
-    }
-}
-
-/// Parses a command-line value as TOML (numbers, booleans, arrays, quoted
-/// strings); anything else is taken as a bare string.
-pub fn parse_value(s: &str) -> Value {
-    let wrapped = format!("v = {}", s);
-    match toml::from_str::<toml::Table>(&wrapped) {
-        Ok(mut t) => t.remove("v").unwrap_or(Value::String(s.into())),
-        Err(_) => Value::String(s.into()),
-    }
-}
-
-/// Sets `a.b.c = value` in a table value, creating intermediate tables.
-pub fn set_path(root: &mut Value, key: &str, value: Value) -> Result<(), String> {
-    let parts = key_parts(key)?;
-    let mut cur = root;
-    for p in &parts[..parts.len() - 1] {
-        let t = cur.as_table_mut().ok_or_else(|| format!("`{}` is not a table", p))?;
-        cur = t.entry(p.to_string()).or_insert_with(|| Value::Table(Default::default()));
-    }
-    let t = cur.as_table_mut().ok_or_else(|| format!("cannot set `{}`", key))?;
-    t.insert(parts[parts.len() - 1].to_string(), value);
-    Ok(())
-}
-
-/// Removes `a.b.c` and any tables left empty. Returns whether it existed.
-pub fn unset_path(root: &mut Value, key: &str) -> bool {
-    fn rec(v: &mut Value, parts: &[&str]) -> bool {
-        let Some(t) = v.as_table_mut() else { return false };
-        if parts.len() == 1 {
-            return t.remove(parts[0]).is_some();
-        }
-        let removed = match t.get_mut(parts[0]) {
-            Some(child) => rec(child, &parts[1..]),
-            None => false,
-        };
-        if removed && t.get(parts[0]).and_then(|c| c.as_table()).is_some_and(|c| c.is_empty()) {
-            t.remove(parts[0]);
-        }
-        removed
-    }
-    match key_parts(key) {
-        Ok(parts) => rec(root, &parts),
-        Err(_) => false,
-    }
-}
-
-pub fn get_path<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
-    let mut cur = root;
-    for p in key.split('.') {
-        cur = cur.get(p)?;
-    }
-    Some(cur)
-}
-
-/// Checks ranges and names. Returns human-readable problems.
-pub fn validate(c: &Config) -> Vec<String> {
-    let mut e = Vec::new();
-    if crate::logger::parse_level(&c.log_level).is_none() {
-        e.push(format!("log_level `{}` is not one of error, warn, info, debug, trace", c.log_level));
-    }
-    if !(0.2..=3600.0).contains(&c.data_interval) {
-        e.push("data_interval must be 0.2-3600 seconds".into());
-    }
-    if c.model != "auto" && crate::model::find(&c.model).is_none() {
-        e.push(format!("unknown model `{}` (see `casebmc model --list`)", c.model));
-    }
-    let f = &c.fan;
-    if f.pwm_min_level > 4 {
-        e.push("fan.pwm_min_level must be 0-4 (off, low, medium, high, full)".into());
-    }
-    if f.up.is_empty() && f.down.is_empty() {
-        // The kernel's trip points.
-    } else if f.up.len() != 4 || f.down.len() != 4 {
-        e.push("fan.up and fan.down need 4 thresholds each (or neither, for the kernel's)".into());
-    } else if !f.up.iter().chain(&f.down).all(|v| v.is_finite()) {
-        e.push("fan thresholds must be numbers".into());
-    } else {
-        for i in 0..4 {
-            if f.down[i] >= f.up[i] {
-                e.push(format!("fan.down[{}] must be below fan.up[{}]", i, i));
-            }
-            if i > 0 && (f.up[i] <= f.up[i - 1] || f.down[i] <= f.down[i - 1]) {
-                e.push("fan thresholds must increase".into());
-            }
-        }
-    }
-    for pin in [f.gpio_pin, f.led_pin, c.vibration.pin] {
-        if pin > 27 {
-            e.push(format!("GPIO {} is not on the 40-pin header (0-27)", pin));
-        }
-    }
-    if c.vibration.enable && c.vibration.pin < 0 {
-        e.push("vibration.pin must be set when vibration.enable is true".into());
-    }
-    let o = &c.oled;
-    if o.rotation != 0 && o.rotation != 180 {
-        e.push("oled.rotation must be 0 or 180".into());
-    }
-    if o.sleep_timeout > 3600 {
-        e.push("oled.sleep_timeout must be 0-3600".into());
-    }
-    if o.pixel_shift != 0 && !(10..=86400).contains(&o.pixel_shift) {
-        e.push("oled.pixel_shift must be 0 or 10-86400".into());
-    }
-    if o.scroll_interval == 0 {
-        e.push("oled.scroll_interval must be at least 1".into());
-    }
-    for p in &o.pages {
-        if !OLED_PAGES.contains(&p.as_str()) && !o.custom.contains_key(p) {
-            e.push(format!("unknown OLED page `{}` ({} or a page in [oled.custom])", p, OLED_PAGES.join(", ")));
-        }
-    }
-    for (name, page) in &o.custom {
-        if !is_simple_name(name) {
-            e.push(format!("oled.custom.{}: page names are 1-32 of a-z, 0-9 and _", name));
-        }
-        if OLED_PAGES.contains(&name.as_str()) {
-            e.push(format!("oled.custom.{}: a built-in page has this name", name));
-        }
-        if page.items.len() > 64 {
-            e.push(format!("oled.custom.{}: at most 64 items", name));
-        }
-        for (i, item) in page.items.iter().enumerate() {
-            if let Err(m) = crate::oled::custom::check_item(item) {
-                e.push(format!("oled.custom.{}.items[{}]: {}", name, i, m));
-            }
-        }
-    }
-    if o.address != "auto" && crate::util::parse_u64_any(&o.address).is_none() {
-        e.push("oled.address must be `auto` or a number like 0x3c".into());
-    }
-    let r = &c.rgb;
-    if !RGB_STYLES.contains(&r.style.as_str()) {
-        e.push(format!("unknown rgb.style `{}` ({})", r.style, RGB_STYLES.join(", ")));
-    }
-    if crate::util::parse_color(&r.color).is_none() {
-        e.push("rgb.color must be #rrggbb".into());
-    }
-    if r.brightness > 100 || r.speed > 100 {
-        e.push("rgb.brightness and rgb.speed are 0-100".into());
-    }
-    if r.led_count == 0 || r.led_count > 256 {
-        e.push("rgb.led_count must be 1-256".into());
-    }
-    if !r.position.is_empty() {
-        let mut seen = vec![false; r.led_count as usize];
-        for &p in &r.position {
-            if p as usize >= seen.len() || std::mem::replace(&mut seen[p as usize], true) {
-                e.push("rgb.position must list each LED index (0..led_count) at most once".into());
-                break;
-            }
-        }
-    }
-    let b = &c.button;
-    if b.long_press_ms <= b.double_click_ms || b.very_long_press_ms <= b.long_press_ms {
-        e.push("button timings must satisfy double_click_ms < long_press_ms < very_long_press_ms".into());
-    }
-    for (ev, act) in c.events.iter().chain(c.ir.keys.iter()) {
-        if crate::events::Action::parse(act).is_none() {
-            e.push(format!("unknown action `{}` for `{}` ({})", act, ev, crate::events::Action::NAMES.join(", ")));
-        }
-    }
-    for ev in c.events.keys() {
-        if !crate::events::is_known_event(ev) {
-            e.push(format!("unknown event `{}`", ev));
-        }
-    }
-    let u = &c.ups;
-    if !(5..=95).contains(&u.shutdown_percentage) {
-        e.push("ups.shutdown_percentage must be 5-95".into());
-    }
-    if u.buzzer_volume > 10 {
-        e.push("ups.buzzer_volume must be 0-10".into());
-    }
-    if !(500..=20000).contains(&u.capacity_mah) {
-        e.push("ups.capacity_mah must be 500-20000".into());
-    }
-    if u.confirm_samples == 0 || u.confirm_samples > 30 {
-        e.push("ups.confirm_samples must be 1-30".into());
-    }
-    for ev in &u.buzz_on {
-        if !UPS_BUZZ_EVENTS.contains(&ev.as_str()) {
-            e.push(format!("unknown ups.buzz_on event `{}`", ev));
-        }
-    }
-    for (ev, seq) in &u.buzz_sequences {
-        if !UPS_BUZZ_EVENTS.contains(&ev.as_str()) {
-            e.push(format!("unknown ups.buzz_sequences event `{}`", ev));
-        }
-        if crate::ups::parse_sequence(seq).is_none() {
-            e.push(format!("ups.buzz_sequences.{}: expected `freq,ms;freq,ms;...`", ev));
-        }
-    }
-    for ev in &c.notify.events {
-        if !NOTIFY_EVENTS.contains(&ev.as_str()) {
-            e.push(format!("unknown notify event `{}` ({})", ev, NOTIFY_EVENTS.join(", ")));
-        }
-    }
-    let em = &c.notify.email;
-    if em.enable && (em.server.is_empty() || em.to.is_empty()) {
-        e.push("notify.email needs server and at least one address in `to`".into());
-    }
-    if em.timeout_secs == 0 || em.timeout_secs > 120 {
-        e.push("notify.email.timeout_secs must be 1-120".into());
-    }
-    let wh = &c.notify.webhook;
-    if wh.enable && !(wh.url.starts_with("http://") || wh.url.starts_with("https://")) {
-        e.push("notify.webhook.url must start with http:// or https://".into());
-    }
-    if c.http.enable && c.http.listen.parse::<std::net::SocketAddr>().is_err() {
-        e.push("http.listen must be address:port".into());
-    }
-    if c.nut.enable && c.nut.listen.parse::<std::net::SocketAddr>().is_err() {
-        e.push("nut.listen must be address:port".into());
-    }
-    if c.history.interval == 0 || c.history.retention < c.history.interval {
-        e.push("history.interval must be >= 1 and history.retention >= interval".into());
-    }
-    if c.history.retention / c.history.interval.max(1) > 200_000 {
-        e.push("history keeps at most 200000 samples; raise interval or lower retention".into());
-    }
-    if c.influxdb.enable && !(c.influxdb.url.starts_with("http://") || c.influxdb.url.starts_with("https://")) {
-        e.push("influxdb.url must start with http:// or https://".into());
-    }
-    if c.mqtt.enable && c.mqtt.host.is_empty() {
-        e.push("mqtt.host must be set".into());
-    }
-    if !c.alerts.temperature_critical.is_finite() {
-        e.push("alerts.temperature_critical must be a number".into());
-    }
-    if !(0.0..=100.0).contains(&c.alerts.disk_full_percent) {
-        e.push("alerts.disk_full_percent must be 0-100".into());
-    }
-    let sv = &c.services;
-    if sv.dirs.len() > 8 {
-        e.push("services.dirs: at most 8 directories".into());
-    }
-    for d in &sv.dirs {
-        if !d.starts_with('/') || d.contains('\0') || d.split('/').any(|p| p == "..") {
-            e.push(format!("services.dirs: `{}` must be an absolute path without `..`", d));
-        }
-    }
-    if !(1..=3600).contains(&sv.interval) {
-        e.push("services.interval must be 1-3600".into());
-    }
-    if sv.stale_after != 0 && !(sv.interval..=604_800).contains(&sv.stale_after) {
-        e.push("services.stale_after must be 0 or between services.interval and 604800".into());
-    }
-    if c.disks.interval == 0 {
-        e.push("disks.interval must be at least 1".into());
-    }
-    e
-}
-
-/// The config as JSON with secrets hidden (header values, URLs with credentials).
-pub fn redacted_json(c: &Config) -> serde_json::Value {
-    let mut v = serde_json::to_value(c).unwrap_or_default();
-    if let Some(h) = v.pointer_mut("/notify/webhook/headers").and_then(|h| h.as_object_mut()) {
-        for val in h.values_mut() {
-            *val = serde_json::Value::String("******".into());
-        }
-    }
-    if let Some(u) = v.pointer_mut("/notify/webhook/url") {
-        if let Some(s) = u.as_str() {
-            *u = serde_json::Value::String(redact_url(s));
-        }
-    }
-    v
-}
-
-fn redact_url(s: &str) -> String {
-    // Keep only the scheme and host: credentials, paths (Slack, Discord and
-    // many others put the token there) and queries are hidden.
-    let Some(scheme_end) = s.find("://") else {
-        return if s.is_empty() { String::new() } else { "******".into() };
-    };
-    let rest = &s[scheme_end + 3..];
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (user, host) = match rest[..end].rsplit_once('@') {
-        Some((_, h)) => ("******@", h),
-        None => ("", &rest[..end]),
-    };
-    let tail = if matches!(&rest[end..], "" | "/") { "" } else { "/******" };
-    format!("{}://{}{}{}", &s[..scheme_end], user, host, tail)
-}
-
-/// Settings that only the config file may change: the socket, files that
-/// hold secrets and the places those secrets are sent to. A control client
-/// changing them could read a secret or have it sent elsewhere.
-pub fn file_only_key(key: &str) -> bool {
-    const KEYS: &[&str] = &[
-        "api",
-        "notify.email.server",
-        "notify.email.port",
-        "notify.email.security",
-        "notify.email.username",
-        "notify.webhook.url",
-        "notify.webhook.headers",
-        "mqtt.host",
-        "mqtt.port",
-        "mqtt.username",
-        "influxdb.url",
-    ];
-    let last = key.rsplit('.').next().unwrap_or(key);
-    last.ends_with("_file") || KEYS.iter().any(|k| key == *k || key.starts_with(&format!("{}.", k)) || k.starts_with(&format!("{}.", key)))
-}
-
-/// Longest key and most levels a runtime setting may have.
-const MAX_KEY_LEN: usize = 128;
-const MAX_KEY_DEPTH: usize = 6;
-
-fn key_parts(key: &str) -> Result<Vec<&str>, String> {
-    let parts: Vec<&str> = key.split('.').collect();
-    if key.len() > MAX_KEY_LEN || parts.len() > MAX_KEY_DEPTH || parts.iter().any(|p| p.is_empty()) {
-        return Err(format!("bad key `{}`", key.chars().take(40).collect::<String>()));
-    }
-    Ok(parts)
-}
+pub use layers::*;
+pub use validate::*;
 
 #[cfg(test)]
 mod tests {
+    use super::validate::redact_url;
     use super::*;
 
     #[test]
@@ -1498,7 +985,19 @@ mod tests {
         let mut l = Layers::empty();
         set_path(&mut l.state, "rgb.color", parse_value("red")).unwrap();
         assert!(l.build("").is_err());
-        // [server] and [host] belong to casebmc-server: kept, not checked.
+        for (key, value) in [
+            ("vibration.debounce_ms", "5000000"),
+            ("rgb.spi_hz", "0"),
+            ("ups.i2c_address", "0x80"),
+            ("notify.webhook.timeout_secs", "0"),
+            ("mqtt.interval", "0"),
+            ("influxdb.interval", "0"),
+        ] {
+            let mut l = Layers::empty();
+            set_path(&mut l.state, key, parse_value(value)).unwrap();
+            assert!(l.build("").is_err(), "{} = {}", key, value);
+        }
+        // [server] and [host] (settings files from 0.5 and older): ignored.
         let mut l = Layers::empty();
         set_path(&mut l.state, "server.stacks_dir", parse_value("/opt/stacks")).unwrap();
         set_path(&mut l.state, "host.upgrade.enable", parse_value("true")).unwrap();
@@ -1550,10 +1049,15 @@ mod tests {
             "mqtt.host",
             "influxdb.url",
             "influxdb.token_file",
+            "services.dirs",
+            "hardware.spi_device",
+            "hardware",
         ] {
             assert!(file_only_key(k), "{}", k);
         }
-        for k in ["fan.gpio_mode", "notify.events", "notify.email.to", "mqtt.interval", "http.allow_control", "oled.pages"] {
+        for k in
+            ["fan.gpio_mode", "notify.events", "notify.email.to", "mqtt.interval", "http.allow_control", "oled.pages", "services.interval"]
+        {
             assert!(!file_only_key(k), "{}", k);
         }
     }
@@ -1566,6 +1070,9 @@ mod tests {
         assert_eq!(redact_url("https://h"), "https://h");
         assert_eq!(redact_url("https://h?k=1"), "https://h/******");
         assert_eq!(redact_url(""), "");
+        let mut c = Config::default();
+        c.influxdb.url = "http://h:8086/write?db=x&u=a&p=hunter2".into();
+        assert!(!super::validate::redacted_json(&c).to_string().contains("hunter2"));
     }
 }
 
@@ -1573,7 +1080,7 @@ mod tests {
 mod packaged_file {
     use super::*;
 
-    const FILE: &str = include_str!("../packaging/casebmc.toml");
+    const FILE: &str = include_str!("../../packaging/casebmc.toml");
 
     #[test]
     fn shipped_config_is_valid_as_is_and_uncommented() {

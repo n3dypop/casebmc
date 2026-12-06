@@ -56,20 +56,27 @@ pub fn level_to_state(level: u8, max: u32) -> u32 {
 pub const PI5_UP: [f64; 4] = [50.0, 60.0, 67.5, 75.0];
 pub const PI5_DOWN: [f64; 4] = [45.0, 55.0, 62.5, 70.0];
 
+/// Four thresholds up and four down (°C).
+pub type Curve = ([f64; 4], [f64; 4]);
+
 /// Thresholds from the kernel's trips `(type, temperature °C, hysteresis °C)`:
 /// the four lowest `active` trips. None when there are fewer than four.
-pub fn curve_from_trips(trips: &[(String, f64, f64)]) -> Option<(Vec<f64>, Vec<f64>)> {
+pub fn curve_from_trips(trips: &[(String, f64, f64)]) -> Option<Curve> {
     let mut active: Vec<(f64, f64)> = trips.iter().filter(|(t, _, _)| t == "active").map(|(_, c, h)| (*c, *h)).collect();
     if active.len() < 4 {
         return None;
     }
     active.sort_by(|a, b| a.0.total_cmp(&b.0));
-    active.truncate(4);
-    Some((active.iter().map(|a| a.0).collect(), active.iter().map(|a| a.0 - a.1.max(0.0)).collect()))
+    Some((std::array::from_fn(|i| active[i].0), std::array::from_fn(|i| active[i].0 - active[i].1.max(0.0))))
+}
+
+/// The configured thresholds, when both lists have four values.
+fn config_curve(cfg: &FanConfig) -> Option<Curve> {
+    Some((cfg.up.as_slice().try_into().ok()?, cfg.down.as_slice().try_into().ok()?))
 }
 
 /// The trips of thermal_zone0 (the CPU zone the Pi 5 fan is bound to).
-fn kernel_curve() -> Option<(Vec<f64>, Vec<f64>)> {
+fn kernel_curve() -> Option<Curve> {
     let zone = PathBuf::from("/sys/class/thermal/thermal_zone0");
     let mut trips = Vec::new();
     for i in 0..16 {
@@ -187,8 +194,8 @@ pub struct FanStatus {
     /// The floor for the Pi 5 fan (`fan.pwm_min_level`).
     pub min_level: u8,
     /// The thresholds in use (°C) and where they come from (`kernel`, `default` or `config`).
-    pub up: Vec<f64>,
-    pub down: Vec<f64>,
+    pub up: [f64; 4],
+    pub down: [f64; 4],
     pub curve: &'static str,
     pub temperature: Option<f64>,
     pub pwm_present: bool,
@@ -209,10 +216,42 @@ pub enum Alert {
     SensorLost,
 }
 
+/// How long to wait before asking again for a GPIO line that could not be
+/// had (another program holds it, or the chip went away).
+const LINE_RETRY: Duration = Duration::from_secs(30);
+
+/// A GPIO line that could not be requested: retried every [`LINE_RETRY`],
+/// logged as an error once per wanted setting.
+struct LineFailure<K> {
+    failed: Option<(K, Instant)>,
+}
+
+impl<K: PartialEq + Copy> LineFailure<K> {
+    fn due(&self, key: K) -> bool {
+        !matches!(self.failed, Some((k, t)) if k == key && t.elapsed() < LINE_RETRY)
+    }
+
+    /// Records a failure; true when it is new (not a retry of the same).
+    fn record(&mut self, key: K) -> bool {
+        let new = !matches!(self.failed, Some((k, _)) if k == key);
+        self.failed = Some((key, Instant::now()));
+        new
+    }
+
+    /// Clears the record; true when there was one.
+    fn clear(&mut self) -> bool {
+        self.failed.take().is_some()
+    }
+}
+
 pub struct Controller {
     chip: Option<String>,
-    fan_line: Option<(i32, bool, Line)>,
-    led_line: Option<(i32, Line)>,
+    /// The case fan line: pin, active low, the line and the value last set.
+    fan_line: Option<(i32, bool, Line, Option<bool>)>,
+    fan_failure: LineFailure<(i32, bool)>,
+    /// The fan LED line: pin, the line and the value last set.
+    led_line: Option<(i32, Line, Option<bool>)>,
+    led_failure: LineFailure<i32>,
     pwm: Option<PwmFan>,
     own_policy: bool,
     /// The zone's governor before casebmc took the fan.
@@ -220,7 +259,7 @@ pub struct Controller {
     /// The kernel has no user_space governor: casebmc can only raise the fan.
     no_user_space: bool,
     /// The kernel's thresholds and whether they were read from the zone.
-    kcurve: (Vec<f64>, Vec<f64>),
+    kcurve: Curve,
     kcurve_read: bool,
     level: u8,
     /// casebmc's curve, kept apart from the level actually set.
@@ -245,13 +284,15 @@ impl Controller {
         Controller {
             chip,
             fan_line: None,
+            fan_failure: LineFailure { failed: None },
             led_line: None,
+            led_failure: LineFailure { failed: None },
             pwm: if simulate { None } else { PwmFan::find() },
             own_policy: false,
             prev_policy: None,
             no_user_space: false,
             kcurve_read: read.is_some(),
-            kcurve: read.unwrap_or_else(|| (PI5_UP.to_vec(), PI5_DOWN.to_vec())),
+            kcurve: read.unwrap_or((PI5_UP, PI5_DOWN)),
             level: MAX_LEVEL, // start at full until the first reading
             curve_level: MAX_LEVEL,
             kernel_level: 0,
@@ -296,27 +337,49 @@ impl Controller {
 
     fn ensure_lines(&mut self, cfg: &FanConfig, has_gpio_fan: bool, has_led: bool) {
         let Some(chip) = self.chip.clone() else { return };
-        let want_fan = if has_gpio_fan && cfg.gpio_pin >= 0 { Some(cfg.gpio_pin) } else { None };
-        if self.fan_line.as_ref().map(|(p, al, _)| (*p, *al)) != want_fan.map(|p| (p, cfg.gpio_active_low)) {
+        let want_fan = if has_gpio_fan && cfg.gpio_pin >= 0 { Some((cfg.gpio_pin, cfg.gpio_active_low)) } else { None };
+        if self.fan_line.as_ref().map(|(p, al, _, _)| (*p, *al)) != want_fan {
             self.fan_line = None;
-            if let Some(pin) = want_fan {
-                // Requested with the fan on: if anything below fails, it stays on.
-                match Line::output(&chip, pin as u32, true, cfg.gpio_active_low, "casebmc-fan") {
-                    Ok(l) => {
-                        log::info!("case fan: GPIO{}{}", pin, if cfg.gpio_active_low { " (active low)" } else { "" });
-                        self.fan_line = Some((pin, cfg.gpio_active_low, l));
+            match want_fan {
+                Some(key @ (pin, active_low)) if self.fan_failure.due(key) => {
+                    // Requested with the fan on: if anything below fails, it stays on.
+                    match Line::output(&chip, pin as u32, true, active_low, "casebmc-fan") {
+                        Ok(l) => {
+                            let again = if self.fan_failure.clear() { " (available again)" } else { "" };
+                            log::info!("case fan: GPIO{}{}{}", pin, if active_low { " (active low)" } else { "" }, again);
+                            self.fan_line = Some((pin, active_low, l, Some(true)));
+                        }
+                        Err(e) if self.fan_failure.record(key) => {
+                            log::error!("cannot drive fan GPIO{}: {}; trying again every {} s", pin, e, LINE_RETRY.as_secs())
+                        }
+                        Err(e) => log::debug!("fan GPIO{}: {}", pin, e),
                     }
-                    Err(e) => log::error!("cannot drive fan GPIO{}: {}", pin, e),
+                }
+                Some(_) => {}
+                None => {
+                    self.fan_failure.clear();
                 }
             }
         }
         let want_led = if has_led && cfg.led_pin >= 0 { Some(cfg.led_pin) } else { None };
-        if self.led_line.as_ref().map(|(p, _)| *p) != want_led {
+        if self.led_line.as_ref().map(|(p, _, _)| *p) != want_led {
             self.led_line = None;
-            if let Some(pin) = want_led {
-                match Line::output(&chip, pin as u32, true, false, "casebmc-fan-led") {
-                    Ok(l) => self.led_line = Some((pin, l)),
-                    Err(e) => log::error!("cannot drive fan LED GPIO{}: {}", pin, e),
+            match want_led {
+                Some(pin) if self.led_failure.due(pin) => match Line::output(&chip, pin as u32, true, false, "casebmc-fan-led") {
+                    Ok(l) => {
+                        if self.led_failure.clear() {
+                            log::info!("fan LED: GPIO{} available again", pin);
+                        }
+                        self.led_line = Some((pin, l, Some(true)));
+                    }
+                    Err(e) if self.led_failure.record(pin) => {
+                        log::error!("cannot drive fan LED GPIO{}: {}; trying again every {} s", pin, e, LINE_RETRY.as_secs())
+                    }
+                    Err(e) => log::debug!("fan LED GPIO{}: {}", pin, e),
+                },
+                Some(_) => {}
+                None => {
+                    self.led_failure.clear();
                 }
             }
         }
@@ -368,13 +431,14 @@ impl Controller {
         }
 
         let floor = cfg.pwm_min_level.min(MAX_LEVEL);
+        // The cooling device's state, read once per pass and kept up to
+        // date with what is written below.
+        let mut pwm_state = self.pwm.as_ref().and_then(|p| p.state());
         match temp {
             Some(t) => {
                 self.read_failures = 0;
-                let next = {
-                    let (up, down) = self.curve(cfg);
-                    next_level(self.curve_level, t, up, down)
-                };
+                let (up, down) = self.curve(cfg);
+                let next = next_level(self.curve_level, t, &up, &down);
                 self.curve_level = next;
                 // The kernel's zone reads the CPU, whatever `temperature_source` is.
                 let cpu =
@@ -382,7 +446,7 @@ impl Controller {
                 self.kernel_level = kernel_level(self.kernel_level, cpu.unwrap_or(t), &self.kcurve.0, &self.kcurve.1);
                 let own = self.curve_level.max(floor);
                 let want = if cfg.pwm_control == PwmControl::Casebmc { own } else { floor };
-                let kernel_state = if self.own_policy { None } else { self.pwm.as_ref().and_then(|p| p.state().map(|s| (p, s))) };
+                let kernel_state = if self.own_policy { None } else { self.pwm.as_ref().zip(pwm_state) };
                 match kernel_state {
                     Some((pwm, s)) => {
                         // The kernel governor drives the PWM fan; casebmc may only add to it.
@@ -392,8 +456,9 @@ impl Controller {
                         }
                         let (l, held) = overlay(k, want, self.kernel_level, self.held);
                         if l != k {
-                            if let Err(e) = pwm.set_state(level_to_state(l, pwm.max_state)) {
-                                log::warn!("cannot set the Pi 5 fan: {}", e);
+                            match pwm.set_state(level_to_state(l, pwm.max_state)) {
+                                Ok(()) => pwm_state = Some(level_to_state(l, pwm.max_state)),
+                                Err(e) => log::warn!("cannot set the Pi 5 fan: {}", e),
                             }
                         }
                         self.held = held;
@@ -426,8 +491,13 @@ impl Controller {
 
         if let Some(pwm) = &self.pwm {
             if self.own_policy || failsafe {
-                if let Err(e) = pwm.set_state(level_to_state(self.level, pwm.max_state)) {
-                    log::warn!("cannot set the Pi 5 fan: {}", e);
+                // Written only when it differs, so the kernel's view stays as set.
+                let target = level_to_state(self.level, pwm.max_state);
+                if pwm_state != Some(target) {
+                    match pwm.set_state(target) {
+                        Ok(()) => pwm_state = Some(target),
+                        Err(e) => log::warn!("cannot set the Pi 5 fan: {}", e),
+                    }
                 }
                 self.held = failsafe && !self.own_policy;
             }
@@ -438,26 +508,20 @@ impl Controller {
         // follows the CPU.
         let fan_on = gpio_on(self.level.max(self.curve_level), cfg.gpio_mode) || failsafe;
         let mut gpio_state = None;
-        if let Some((pin, _, line)) = &self.fan_line {
-            match line.set(fan_on) {
-                Ok(()) => gpio_state = Some(fan_on),
-                Err(e) => log::warn!("fan GPIO{}: {}", pin, e),
-            }
+        if let Some((pin, _, line, last)) = &mut self.fan_line {
+            gpio_state = set_line(*pin, "fan", line, last, fan_on);
         } else if self.simulate && has_gpio_fan {
             gpio_state = Some(fan_on);
         }
         let led = led_on(cfg.led, fan_on);
         let mut led_state = None;
-        if let Some((pin, line)) = &self.led_line {
-            match line.set(led) {
-                Ok(()) => led_state = Some(led),
-                Err(e) => log::warn!("fan LED GPIO{}: {}", pin, e),
-            }
+        if let Some((pin, line, last)) = &mut self.led_line {
+            led_state = set_line(*pin, "fan LED", line, last, led);
         }
 
-        let (pwm_state, pwm_max, rpm) = match &self.pwm {
-            Some(p) => (p.state(), Some(p.max_state), p.rpm()),
-            None => (None, None, None),
+        let (pwm_max, rpm) = match &self.pwm {
+            Some(p) => (Some(p.max_state), p.rpm()),
+            None => (None, None),
         };
         // Stall: the fan should spin but reports 0 RPM.
         let mut stalled = false;
@@ -475,14 +539,15 @@ impl Controller {
             self.stall_reported = false;
         }
 
+        let (up, down) = self.curve(cfg);
         self.status = FanStatus {
             level: self.level,
             level_name: LEVEL_NAMES[self.level as usize],
             controller: if failsafe { "failsafe" } else { controller },
             min_level: floor,
-            up: self.curve(cfg).0.to_vec(),
-            down: self.curve(cfg).1.to_vec(),
-            curve: if !cfg.up.is_empty() {
+            up,
+            down,
+            curve: if config_curve(cfg).is_some() {
                 "config"
             } else if self.kcurve_read {
                 "kernel"
@@ -504,11 +569,11 @@ impl Controller {
 
     /// Fans on (stop, error or panic path).
     pub fn failsafe(&mut self) {
-        if let Some((_, _, l)) = &self.fan_line {
-            let _ = l.set(true);
+        if let Some((_, _, l, last)) = &mut self.fan_line {
+            *last = l.set(true).ok().map(|()| true);
         }
-        if let Some((_, l)) = &self.led_line {
-            let _ = l.set(true);
+        if let Some((_, l, last)) = &mut self.led_line {
+            *last = l.set(true).ok().map(|()| true);
         }
         if self.own_policy {
             if let Some(p) = &self.pwm {
@@ -528,13 +593,24 @@ impl Controller {
     }
 
     /// casebmc's thresholds: the configured ones, else the kernel's.
-    fn curve<'a>(&'a self, cfg: &'a FanConfig) -> (&'a [f64], &'a [f64]) {
-        if cfg.up.len() == 4 && cfg.down.len() == 4 {
-            (&cfg.up, &cfg.down)
-        } else {
-            (&self.kcurve.0, &self.kcurve.1)
-        }
+    fn curve(&self, cfg: &FanConfig) -> Curve {
+        config_curve(cfg).unwrap_or(self.kcurve)
     }
+}
+
+/// Sets a GPIO line when `on` differs from the value `last` set; returns
+/// the line's value, or None after an error (set again next time).
+fn set_line(pin: i32, what: &str, line: &Line, last: &mut Option<bool>, on: bool) -> Option<bool> {
+    if *last != Some(on) {
+        *last = match line.set(on) {
+            Ok(()) => Some(on),
+            Err(e) => {
+                log::warn!("{} GPIO{}: {}", what, pin, e);
+                None
+            }
+        };
+    }
+    *last
 }
 
 impl Drop for Controller {
