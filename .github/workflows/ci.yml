@@ -78,7 +78,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: cargo test --locked
       - run: cargo install cargo-deb --version "$CARGO_DEB" --locked
-      - run: cargo deb --locked && cargo deb --locked --no-build --variant server
+      - run: cargo deb --locked && cargo deb --locked --variant server
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: casebmc-deb

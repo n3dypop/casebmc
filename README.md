@@ -103,7 +103,7 @@ Or build the package yourself (on the Pi, or any arm64 Linux):
 ```sh
 cargo install cargo-deb
 cargo deb
-cargo deb --no-build --variant server   # casebmc-server, if wanted
+cargo deb --variant server   # casebmc-server, if wanted
 sudo apt install ./target/debian/casebmc_*_arm64.deb
 ```
 

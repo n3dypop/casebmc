@@ -55,7 +55,7 @@ jobs:
         run: |
           mkdir dist
           cargo deb --locked --deb-version "$DEB_VERSION" --output dist/
-          cargo deb --locked --no-build --variant server --deb-version "$DEB_VERSION" --output dist/
+          cargo deb --locked --variant server --deb-version "$DEB_VERSION" --output dist/
           cp packaging/casebmc-update dist/
           cd dist && sha256sum casebmc_*.deb casebmc-server_*.deb casebmc-update > SHA256SUMS && cat SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
