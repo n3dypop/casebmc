@@ -1,0 +1,18 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    # casebmcd reads the new drop-in (20-server.toml).
+    systemctl try-reload-or-restart casebmcd.service >/dev/null 2>&1 || true
+    # Running monitors move to the new program. The stacks keep running;
+    # each monitor runs ON_DOWN, then ON_UP after its first good checks.
+    if [ -n "$2" ]; then
+        systemctl try-restart 'casebmc-stack-monitor@*.service' >/dev/null 2>&1 || true
+    else
+        echo "casebmc-server: put stacks in server.stacks_dir (default /srv/stacks/<name>/compose.yaml)," >&2
+        echo "  then \`casebmc stack up <name>\`." >&2
+    fi
+fi
+
+exit 0

@@ -1,0 +1,64 @@
+#!/bin/sh
+# Runs tests/stacks/demo through systemd with casebmc-stack, as CI does:
+# root, Docker, the units installed and server.stacks_dir set to tests/stacks.
+set -eu
+
+OUT=/tmp/casebmc-ci
+rm -rf "$OUT"
+mkdir -p "$OUT"
+: >"$OUT/hooks"
+: >"$OUT/monitor"
+
+fail() {
+    echo "FAILED: $*" >&2
+    casebmc-stack health >&2 || true
+    journalctl --no-pager -n 80 -u 'casebmc-stack@demo.service' -u 'casebmc-stack-monitor@demo.service' >&2 || true
+    exit 1
+}
+
+# Waits up to $2 seconds for the monitor's state $1.
+wait_for() {
+    i=0
+    while [ "$(casebmc-stack state demo)" != "$1" ]; do
+        i=$((i + 1))
+        [ "$i" -le $(($2 * 4)) ] || fail "no state $1 after $2 s (now $(casebmc-stack state demo))"
+        sleep 0.25
+    done
+    echo "state: $1"
+}
+
+count() { grep -c "^$1\$" "$OUT/monitor" || true; }
+containers() { docker ps -aq --filter label=com.docker.compose.project=demo; }
+
+casebmc-stack up demo
+systemctl is-active --quiet casebmc-stack@demo.service || fail "the stack's unit is not active"
+systemctl is-active --quiet casebmc-stack-monitor@demo.service || fail "the monitor is not active"
+grep -q "^pre-start demo demo\$" "$OUT/hooks" || fail "pre-start did not run with STACK"
+grep -q "^post-start demo demo\$" "$OUT/hooks" || fail "post-start did not run"
+wait_for up 60
+[ "$(count ON_DOWN)" = 1 ] || fail "ON_DOWN did not run once at start"
+[ "$(count ON_UP)" = 1 ] || fail "ON_UP did not run"
+casebmc-stack list | tee /dev/stderr | grep -Eq '^demo +enabled +active +up +app:running' || fail "list"
+
+# A stopped container makes the stack down at once (Docker events).
+# shellcheck disable=SC2046 # one ID per word
+docker stop $(containers) >/dev/null
+wait_for down 10
+[ "$(count ON_DOWN)" = 2 ] || fail "ON_DOWN did not run for the stop"
+# shellcheck disable=SC2046
+docker start $(containers) >/dev/null
+wait_for up 60
+[ "$(count ON_UP)" = 2 ] || fail "ON_UP did not run again"
+
+casebmc-stack reload demo
+grep -q "^reload demo demo\$" "$OUT/hooks" || fail "reload"
+
+# The monitor stops first and leaves `stopped`; the containers go.
+casebmc-stack down demo
+wait_for stopped 30
+[ "$(count ON_DOWN)" = 3 ] || fail "ON_DOWN did not run at the stop"
+[ -z "$(containers)" ] || fail "containers left behind"
+grep -q "^post-stop demo demo\$" "$OUT/hooks" || fail "post-stop did not run"
+! systemctl is-enabled --quiet casebmc-stack@demo.service || fail "still enabled"
+
+echo "casebmc-stack: all good"

@@ -57,6 +57,12 @@
 #interval = 5                # seconds between reads
 #stale_after = 60            # no newer report for this long: unknown (0 = never)
 
+# Docker Compose stacks (the casebmc-server package; see the README). Best
+# set in a drop-in, which every user can read: /etc/casebmc/casebmc.d/*.toml.
+#[server]
+#stacks_dir = "/srv/stacks"          # <stacks_dir>/<name>/compose.yaml
+#state_dir = "/run/casebmc-server"   # the monitors' states
+
 #[rgb]
 #enable = true
 #style = "breathing"         # solid, breathing, flow, flow_reverse, rainbow, rainbow_reverse, hue_cycle

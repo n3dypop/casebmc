@@ -1,0 +1,1 @@
+echo "post-stop $STACK $CASEBMC_STACK" >> /tmp/casebmc-ci/hooks

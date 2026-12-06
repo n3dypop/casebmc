@@ -57,6 +57,7 @@ pub struct Config {
     pub notify: NotifyConfig,
     pub alerts: AlertConfig,
     pub services: ServicesConfig,
+    pub server: ServerConfig,
     pub disks: DiskConfig,
     pub network: NetworkConfig,
     pub history: HistoryConfig,
@@ -87,6 +88,7 @@ impl Default for Config {
             notify: NotifyConfig::default(),
             alerts: AlertConfig::default(),
             services: ServicesConfig::default(),
+            server: ServerConfig::default(),
             disks: DiskConfig::default(),
             network: NetworkConfig::default(),
             history: HistoryConfig::default(),
@@ -688,6 +690,35 @@ pub struct ServicesConfig {
     pub stale_after: u64,
 }
 
+/// Settings of `casebmc-stack` (the casebmc-server package); casebmcd does
+/// not use them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ServerConfig {
+    /// One directory per Compose stack: `<stacks_dir>/<name>/compose.yaml`.
+    pub stacks_dir: String,
+    /// Where the stack monitors write their states (`services.dirs` reads it).
+    pub state_dir: String,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        ServerConfig { stacks_dir: "/srv/stacks".into(), state_dir: "/run/casebmc-server".into() }
+    }
+}
+
+impl ServerConfig {
+    pub fn validate(&self) -> Vec<String> {
+        let mut e = Vec::new();
+        for (k, d) in [("server.stacks_dir", &self.stacks_dir), ("server.state_dir", &self.state_dir)] {
+            if !d.starts_with('/') || d.contains('\0') || d.split('/').any(|p| p == "..") {
+                e.push(format!("{}: `{}` must be an absolute path without `..`", k, d));
+            }
+        }
+        e
+    }
+}
+
 impl Default for ServicesConfig {
     fn default() -> Self {
         ServicesConfig { dirs: Vec::new(), interval: 5, stale_after: 60 }
@@ -915,6 +946,47 @@ pub fn dropins(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
+/// The configuration files in the order they apply: vendor drop-ins (less
+/// those a site drop-in of the same name masks), the main file, site
+/// drop-ins. The runtime state comes after them.
+fn layer_files(paths: &Paths) -> Result<Vec<PathBuf>, String> {
+    let site = dropins(&paths.dropin_dir())?;
+    let mut files: Vec<PathBuf> =
+        dropins(&paths.vendor)?.into_iter().filter(|v| !site.iter().any(|s| s.file_name() == v.file_name())).collect();
+    files.push(paths.config.clone());
+    files.extend(site);
+    Ok(files)
+}
+
+/// The `[server]` settings (for `casebmc-stack`), from every layer this
+/// process can read: the main file and the runtime state are readable by
+/// root and the casebmc group only, so other users see the drop-ins alone.
+/// Also returns the files skipped for that.
+pub fn load_server(paths: &Paths) -> Result<(ServerConfig, Vec<String>), String> {
+    let mut files = layer_files(paths)?;
+    files.push(paths.state.clone());
+    let mut merged = Value::Table(Default::default());
+    let mut skipped = Vec::new();
+    for f in files {
+        match std::fs::read_to_string(&f) {
+            Ok(s) => merge(&mut merged, &toml::from_str::<Value>(&s).map_err(|e| format!("{}: {}", f.display(), e))?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => skipped.push(f.display().to_string()),
+            Err(e) => return Err(format!("{}: {}", f.display(), e)),
+        }
+    }
+    let server: ServerConfig = match merged.get("server") {
+        Some(v) => v.clone().try_into().map_err(|e: toml::de::Error| format!("server: {}", e))?,
+        None => ServerConfig::default(),
+    };
+    let errors = server.validate();
+    if errors.is_empty() {
+        Ok((server, skipped))
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 /// Every leaf key set in a table (`oled.pages`, `rgb.color`), sorted.
 pub fn leaf_keys(v: &Value) -> Vec<String> {
     fn walk(v: &Value, prefix: &str, out: &mut Vec<String>) {
@@ -946,14 +1018,9 @@ impl Layers {
     }
 
     pub fn load(paths: &Paths) -> Result<Layers, String> {
-        let site = dropins(&paths.dropin_dir())?;
-        let mut files: Vec<PathBuf> =
-            dropins(&paths.vendor)?.into_iter().filter(|v| !site.iter().any(|s| s.file_name() == v.file_name())).collect();
-        files.push(paths.config.clone());
-        files.extend(site);
         let mut sources = Vec::new();
         let mut file = Value::Table(Default::default());
-        for f in files {
+        for f in layer_files(paths)? {
             let value = load_toml(&f)?;
             if !value.is_table() {
                 return Err(format!("{}: not a table", f.display()));
@@ -1299,6 +1366,7 @@ pub fn validate(c: &Config) -> Vec<String> {
     if !(0.0..=100.0).contains(&c.alerts.disk_full_percent) {
         e.push("alerts.disk_full_percent must be 0-100".into());
     }
+    e.extend(c.server.validate());
     let sv = &c.services;
     if sv.dirs.len() > 8 {
         e.push("services.dirs: at most 8 directories".into());

@@ -28,8 +28,8 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --no-default-features -- -D warnings
       - run: cargo test
-      - name: Update script
-        run: shellcheck packaging/casebmc-update packaging/debian/* packaging/kernel/zz-casebmc
+      - name: Shell scripts
+        run: shellcheck packaging/casebmc-update packaging/debian/* packaging/server/debian/* packaging/kernel/zz-casebmc tests/server.sh
       - name: Overlays compile
         run: |
           sudo apt-get install -y device-tree-compiler
@@ -44,6 +44,28 @@ jobs:
           toolchain: "1.88"
       - run: cargo check --all-targets --locked
 
+  # casebmc-stack for real: systemd units, Docker, a stack with hooks and a
+  # monitor (tests/server.sh).
+  server:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST }}
+      - run: cargo build --release --locked --bin casebmc-stack
+      - name: Install
+        run: |
+          sudo install -m 755 target/release/casebmc-stack /usr/sbin/
+          sudo install -m 644 packaging/systemd/casebmc-stack@.service packaging/systemd/casebmc-stack-monitor@.service /etc/systemd/system/
+          sudo install -d /etc/casebmc/casebmc.d
+          printf '[server]
+stacks_dir = "%s"
+' "$PWD/tests/stacks" | sudo tee /etc/casebmc/casebmc.d/50-ci.toml
+          sudo systemctl daemon-reload
+          docker compose version
+      - run: sudo sh tests/server.sh
+
   # The same build as a release (Debian 12 on arm64), without publishing.
   arm64:
     runs-on: ubuntu-24.04-arm
@@ -57,7 +79,8 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: cargo test --locked
-      - run: cargo install cargo-deb --version "$CARGO_DEB" --locked && cargo deb --locked
+      - run: cargo install cargo-deb --version "$CARGO_DEB" --locked
+      - run: cargo deb --locked && cargo deb --locked --no-build --variant server
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: casebmc-deb

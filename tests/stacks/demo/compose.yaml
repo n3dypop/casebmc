@@ -1,0 +1,10 @@
+# A stack for the CI test of casebmc-stack (tests/server.sh).
+services:
+  app:
+    image: busybox:1.37
+    command: ["sleep", "86400"]
+    init: true
+    healthcheck:
+      test: ["CMD", "true"]
+      interval: 1s
+      start_period: 1s
