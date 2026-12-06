@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.8.0 (2026-12-07)
+
+### Changed
+
+- casebmcd asks logind over D-Bus to power off or reboot instead of running
+  `systemctl`; a shutdown inhibitor that blocks still refuses the request
+  unless the battery is about to run out.
+- `casebmc bootcfg apply` installs the `.dtbo` the package ships and no
+  longer runs `dtc`; a self-built package needs the overlays compiled before
+  `cargo deb` (overlays compiled by older versions are still used).
+
 ## 0.7.0 (2026-12-06)
 
 ### Added

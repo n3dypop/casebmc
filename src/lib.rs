@@ -11,6 +11,7 @@ pub mod button;
 pub mod cli;
 pub mod config;
 pub mod daemon;
+pub mod dbus;
 pub mod doctor;
 pub mod events;
 pub mod fan;

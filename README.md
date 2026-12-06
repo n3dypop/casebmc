@@ -100,6 +100,8 @@ Or build the package yourself (on the Pi, or any arm64 Linux):
 
 ```sh
 cargo install cargo-deb
+sudo apt install device-tree-compiler
+for f in overlays/*.dts; do dtc -@ -q -I dts -O dtb -o "${f%.dts}.dtbo" "$f"; done
 cargo deb
 sudo apt install ./target/debian/casebmc_*_arm64.deb
 ```

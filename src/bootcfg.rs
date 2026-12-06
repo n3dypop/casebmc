@@ -12,12 +12,10 @@ pub const END: &str = "# casebmc end";
 
 pub const CONFIG_CANDIDATES: &[&str] = &["/boot/firmware/config.txt", "/boot/config.txt"];
 /// Overlays shipped by the package: the `.dts` sources and the `.dtbo`
-/// files the release build compiles from them (used as they are; without
-/// one, `dtc` compiles the source).
+/// files the release build compiles from them.
 pub const OVERLAY_SOURCE: &str = "/usr/share/casebmc/overlays";
-/// Overlays compiled by `casebmc bootcfg apply` (as root). Outside the
-/// daemon's own state directory: what lands on the boot partition must not
-/// be writable by the daemon account.
+/// Overlays compiled on the Pi by casebmc before 0.8 (as root); still used
+/// when the package has no `.dtbo`.
 pub const OVERLAY_STORE: &str = "/var/lib/casebmc-boot/overlays";
 
 pub fn find_config(root: &Path) -> Option<PathBuf> {
@@ -173,8 +171,8 @@ pub fn overlay_dir(config: &Path, text: &str) -> PathBuf {
 }
 
 /// Copies a compiled overlay into the overlays directory of `config`
-/// (`text` its content). Uses a `.dtbo` from the package or the store, and
-/// otherwise compiles the package's `.dts` into the store with `dtc`.
+/// (`text` its content): the package's `.dtbo`, or one an older casebmc
+/// compiled into the store.
 pub fn install_overlay(root: &Path, config: &Path, text: &str, name: &str, dry_run: bool) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     let dtbo_name = format!("{}.dtbo", name);
@@ -184,29 +182,15 @@ pub fn install_overlay(root: &Path, config: &Path, text: &str, name: &str, dry_r
     if !dst_dir.is_dir() {
         return Err(format!("{} does not exist; is {} the boot configuration?", dst_dir.display(), config.display()));
     }
-    let mut compiled = [src_dir.join(&dtbo_name), store.join(&dtbo_name)].into_iter().find(|p| p.is_file());
-    if compiled.is_none() {
-        let dts = src_dir.join(format!("{}.dts", name));
-        if !dts.is_file() {
-            return Err(format!("overlay {} not found in {}", name, src_dir.display()));
-        }
-        let out = store.join(&dtbo_name);
-        notes.push(format!("dtc -@ -I dts -O dtb -o {} {}", out.display(), dts.display()));
-        if !dry_run {
-            std::fs::create_dir_all(&store).map_err(|e| e.to_string())?;
-            let st = std::process::Command::new("dtc")
-                .args(["-@", "-q", "-I", "dts", "-O", "dtb", "-o"])
-                .arg(&out)
-                .arg(&dts)
-                .status()
-                .map_err(|e| format!("cannot run dtc ({}); install the device-tree-compiler package", e))?;
-            if !st.success() {
-                return Err(format!("dtc failed for {}", dts.display()));
-            }
-        }
-        compiled = Some(out);
-    }
-    let compiled = compiled.expect("set above");
+    let compiled = [src_dir.join(&dtbo_name), store.join(&dtbo_name)].into_iter().find(|p| p.is_file()).ok_or_else(|| {
+        format!(
+            "{} not found in {}; a self-built package needs `dtc -@ -I dts -O dtb -o overlays/{} overlays/{}.dts` before `cargo deb`",
+            dtbo_name,
+            src_dir.display(),
+            dtbo_name,
+            name
+        )
+    })?;
     let dst = dst_dir.join(&dtbo_name);
     notes.push(format!("copy {} -> {}", compiled.display(), dst.display()));
     if !dry_run {
