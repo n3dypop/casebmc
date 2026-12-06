@@ -1,6 +1,6 @@
 [package]
 name = "casebmc"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -89,8 +89,14 @@ assets = [
 # configuration it shares).
 [package.metadata.deb.variants.server]
 name = "casebmc-server"
-extended-description = """casebmc-server runs Docker Compose stacks as systemd units, with hooks around start and stop and a monitor per stack that runs commands when the stack goes up or down. casebmcd shows the monitors' states on the case's OLED, in its status and in its metrics. It runs as root; casebmcd stays unprivileged."""
-depends = "$auto, systemd, casebmc (>= 0.4.0), docker-compose-plugin | docker-compose"
+extended-description = """\
+casebmc-server runs Docker Compose stacks as systemd units, with hooks around \
+start and stop and a monitor per stack that runs commands when the stack goes \
+up or down. casebmcd shows the monitors' states on the case's OLED, in its \
+status and in its metrics. It can also upgrade the apt packages every day \
+(off by default) and show when a reboot is needed. It runs as root; casebmcd \
+stays unprivileged."""
+depends = "$auto, systemd, apt, casebmc (>= 0.5.0), docker-compose-plugin | docker-compose"
 recommends = ""
 conf-files = []
 maintainer-scripts = "packaging/server/debian/"
@@ -98,5 +104,9 @@ assets = [
     ["target/release/casebmc-stack", "usr/sbin/", "755"],
     ["packaging/systemd/casebmc-stack@.service", "lib/systemd/system/", "644"],
     ["packaging/systemd/casebmc-stack-monitor@.service", "lib/systemd/system/", "644"],
+    ["packaging/systemd/casebmc-host-upgrade.service", "lib/systemd/system/", "644"],
+    ["packaging/systemd/casebmc-host-upgrade.timer", "lib/systemd/system/", "644"],
+    ["packaging/systemd/casebmc-host-status.service", "lib/systemd/system/", "644"],
+    ["packaging/systemd/casebmc-host-status.timer", "lib/systemd/system/", "644"],
     ["packaging/server/20-server.toml", "usr/lib/casebmc/casebmc.d/", "644"],
 ]

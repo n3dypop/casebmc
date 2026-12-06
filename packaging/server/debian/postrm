@@ -4,7 +4,7 @@ set -e
 if [ "$1" = "purge" ]; then
     # Stacks enabled with `casebmc stack up`.
     rm -f /etc/systemd/system/*.wants/casebmc-stack@*.service
-    rm -rf /run/casebmc-server
+    rm -rf /run/casebmc-server /var/lib/casebmc-server
 fi
 systemctl daemon-reload >/dev/null 2>&1 || true
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then

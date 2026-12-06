@@ -1,0 +1,7 @@
+[Unit]
+Description=Show the state of the apt upgrades in casebmc (casebmc-server)
+Documentation=https://github.com/n3dypop/casebmc
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/casebmc-stack __host-refresh

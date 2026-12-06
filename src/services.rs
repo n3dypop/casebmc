@@ -13,8 +13,9 @@
 //! Only `state` is required: `up`, `down`, `starting`, `stopping` or
 //! `stopped` (left on purpose: never stale, not a problem). `checked` is the
 //! Unix time of the writer's last check (default: the file's modification
-//! time); after `services.stale_after` seconds without a newer one the
-//! service shows as `unknown`. Writers replace the file in one step (write a
+//! time); after `services.stale_after` seconds without a newer one (or the
+//! file's own `stale_after`, at most a week, for writers that report less
+//! often) the service shows as `unknown`. Writers replace the file in one step (write a
 //! temporary file in the same directory, then rename it); names starting with
 //! `.` are skipped. Deleting the file removes the service. Symbolic links and
 //! anything but a regular file are not read (the service shows as `unknown`).
@@ -34,6 +35,8 @@ pub const MAX_SERVICES: usize = 32;
 pub const MAX_FILE_BYTES: u64 = 4096;
 pub const MAX_LABEL_CHARS: usize = 32;
 pub const MAX_DETAIL_CHARS: usize = 128;
+/// The longest `stale_after` a file may ask for (a week).
+pub const MAX_STALE_AFTER: u64 = 7 * 86400;
 
 /// The state casebmc shows. The order is the display order: problems first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -223,6 +226,8 @@ pub fn parse(name: &str, file: &str, data: Result<&[u8], String>, mtime: Option<
         s.error = Some(format!("unknown state `{}` ({})", clean(word, 16), State::NAMES.join(", ")));
         return s;
     };
+    // A writer that reports less often than `services.stale_after` says so.
+    let stale_after = unix(v.get("stale_after")).map_or(stale_after, |x| x.min(MAX_STALE_AFTER));
     if state != State::Stopped && stale_after > 0 {
         match s.checked {
             Some(c) if now.saturating_sub(c) > stale_after => {
@@ -388,6 +393,10 @@ mod tests {
         assert_eq!(unread.state, State::Unknown);
         // stale_after = 0: never stale.
         assert_eq!(parse("dns", "f", Ok(br#"{"state":"up","checked":1}"#), None, 99999, 0).state, State::Up);
+        // A file's own stale_after wins (at most a week).
+        assert_eq!(p(r#"{"state":"up","checked":1000,"stale_after":7200}"#, None, 5000).state, State::Up);
+        assert_eq!(p(r#"{"state":"up","checked":1000,"stale_after":10}"#, None, 1020).state, State::Unknown);
+        assert_eq!(p(r#"{"state":"up","checked":0,"stale_after":99999999}"#, None, 8 * 86400).state, State::Unknown);
     }
 
     #[test]

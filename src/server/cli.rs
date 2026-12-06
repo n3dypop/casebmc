@@ -1,6 +1,6 @@
 //! The `casebmc-stack` command (also `casebmc stack ...`).
 
-use super::{monitor, stack, Dirs};
+use super::{host, monitor, stack, Dirs};
 use crate::config::{self, Paths};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -48,6 +48,11 @@ enum Cmd {
     },
     /// The monitor's state word only (up, down, starting, stopping, stopped or -).
     State { name: String },
+    /// Upkeep of the host: the daily apt upgrade (host.upgrade.enable).
+    Host {
+        #[command(subcommand)]
+        c: HostCmd,
+    },
     #[command(name = "__start", hide = true)]
     Start { name: String },
     #[command(name = "__stop", hide = true)]
@@ -56,6 +61,18 @@ enum Cmd {
     Monitor { name: String },
     #[command(name = "__monitor-stop", hide = true)]
     MonitorStop { name: String },
+    #[command(name = "__host-upgrade", hide = true)]
+    HostUpgrade,
+    #[command(name = "__host-refresh", hide = true)]
+    HostRefresh,
+}
+
+#[derive(Subcommand)]
+enum HostCmd {
+    /// The last upgrade, packages held back, whether a reboot is needed.
+    Status,
+    /// Upgrade the apt packages now (also when the daily upgrade is off).
+    Upgrade,
 }
 
 fn is_root() -> bool {
@@ -73,8 +90,12 @@ fn as_root() -> String {
 
 fn run(cli: Cli) -> Result<(), String> {
     let cmd = cli.cmd.unwrap_or(Cmd::List);
-    let privileged = matches!(cmd, Cmd::Up { .. } | Cmd::Down { .. } | Cmd::Restart { .. } | Cmd::Reload { .. });
-    let internal = matches!(cmd, Cmd::Start { .. } | Cmd::Stop { .. } | Cmd::Monitor { .. } | Cmd::MonitorStop { .. });
+    let privileged =
+        matches!(cmd, Cmd::Up { .. } | Cmd::Down { .. } | Cmd::Restart { .. } | Cmd::Reload { .. } | Cmd::Host { c: HostCmd::Upgrade });
+    let internal = matches!(
+        cmd,
+        Cmd::Start { .. } | Cmd::Stop { .. } | Cmd::Monitor { .. } | Cmd::MonitorStop { .. } | Cmd::HostUpgrade | Cmd::HostRefresh
+    );
     if !is_root() {
         if privileged {
             return Err(as_root());
@@ -83,13 +104,25 @@ fn run(cli: Cli) -> Result<(), String> {
             return Err("this is run by systemd, as root".into());
         }
     }
-    let (server, skipped) = match (&cli.stacks_dir, &cli.state_dir) {
-        (Some(_), Some(_)) => (config::ServerConfig::default(), Vec::new()),
+    let settings = match (&cli.stacks_dir, &cli.state_dir) {
+        (Some(_), Some(_)) => config::ServerSettings::default(),
         _ => config::load_server(&Paths::default())?,
     };
+    let skipped = settings.skipped;
+    let upgrades = settings.host.upgrade.enable;
     let dirs = Dirs {
-        stacks: cli.stacks_dir.unwrap_or_else(|| server.stacks_dir.into()),
-        state: cli.state_dir.unwrap_or_else(|| server.state_dir.into()),
+        stacks: cli.stacks_dir.unwrap_or_else(|| settings.server.stacks_dir.into()),
+        state: cli.state_dir.unwrap_or_else(|| settings.server.state_dir.into()),
+    };
+    let last = std::path::Path::new(host::LAST);
+    let upgrade_now = || {
+        let l = host::upgrade(last);
+        host::refresh(&dirs, upgrades, last)?;
+        if l.ok {
+            Ok(())
+        } else {
+            Err(l.message)
+        }
     };
     let r = match cmd {
         Cmd::List => {
@@ -114,6 +147,18 @@ fn run(cli: Cli) -> Result<(), String> {
         Cmd::Stop { name } => stack::stop(&dirs, &name),
         Cmd::Monitor { name } => monitor::run(&dirs, &name),
         Cmd::MonitorStop { name } => monitor::stop(&dirs, &name),
+        Cmd::Host { c: HostCmd::Status } => {
+            print!("{}", host::status(upgrades, last));
+            Ok(())
+        }
+        Cmd::Host { c: HostCmd::Upgrade } => upgrade_now(),
+        // casebmc-host-upgrade.timer: only when switched on.
+        Cmd::HostUpgrade if upgrades => upgrade_now(),
+        Cmd::HostUpgrade => {
+            println!("the daily upgrade is off (host.upgrade.enable)");
+            host::refresh(&dirs, false, last)
+        }
+        Cmd::HostRefresh => host::refresh(&dirs, upgrades, last),
     };
     r.map_err(|e| {
         if skipped.is_empty() {

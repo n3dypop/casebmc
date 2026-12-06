@@ -7,7 +7,8 @@ native daemon (`casebmcd`) and a command-line tool (`casebmc`).
 
 The optional `casebmc-server` package adds what a small home server needs
 next to that: Docker Compose stacks started and stopped by systemd, with
-hooks and a monitor per stack whose state shows on the case
+hooks and a monitor per stack whose state shows on the case, and an
+optional daily apt upgrade
 ([below](#home-server-docker-compose-stacks)).
 
 It supports the hardware of the SunFounder Pironman 5 family and can replace
@@ -258,6 +259,7 @@ and `-`:
 | `since` | Unix time the state began |
 | `label` | name on the OLED (default: the file name; at most 32 characters, Latin-1 shows best) |
 | `detail` | a short explanation (at most 128 characters) |
+| `stale_after` | seconds after `checked` before the service goes stale, for writers that report less often than `services.stale_after` (at most a week) |
 
 Other fields are ignored. Write a temporary file in the same directory and
 rename it over the old one, so casebmc never reads half a file; names that
@@ -364,6 +366,37 @@ own, such as `/etc/casebmc/casebmc.d/50-site.toml`: unlike
 `/etc/casebmc/casebmc.toml`, drop-ins are readable by every user, so
 `casebmc stack list` finds the stacks without root.
 
+### Daily apt upgrade
+
+casebmc-server can also keep the host's apt packages up to date. It is off
+until switched on, best in a drop-in:
+
+```toml
+[host.upgrade]
+enable = true
+```
+
+`casebmc-host-upgrade.timer` then runs every day at about 04:00 (another
+time: `systemctl edit casebmc-host-upgrade.timer`, missed runs happen after
+the next boot): `apt-get update`, then `apt-get upgrade --with-new-pkgs`,
+keeping configuration files you changed. Upgrades that would remove packages
+are held back for `apt full-upgrade` by hand, and nothing reboots. The log is
+`journalctl -u casebmc-host-upgrade`.
+
+The result shows as the watched service `host-upgrade` (labelled `upgrade`
+on the OLED), renewed every 30 minutes and after each run:
+
+| State | When |
+|---|---|
+| `up` | the last upgrade worked; the detail names packages held back, if any |
+| `down` | the last upgrade failed, a reboot is needed (`/run/reboot-required`, from any upgrade), or none worked for three days |
+| `starting` | no upgrade has run yet |
+
+```sh
+casebmc stack host status        # last upgrade, held back, reboot needed
+sudo casebmc stack host upgrade  # upgrade now (also when the daily one is off)
+```
+
 ## Command line
 
 | Command | Does |
@@ -380,6 +413,7 @@ own, such as `/etc/casebmc/casebmc.d/50-site.toml`: unlike
 | `casebmc kiosk enable` | full-screen status page on an attached display |
 | `casebmc pironman5 migrate` / `purge` | move from pironman5 |
 | `casebmc stack list\|up\|down\|logs NAME` | Docker Compose stacks (casebmc-server) |
+| `casebmc stack host status` / `host upgrade` | the daily apt upgrade (casebmc-server) |
 
 Add `--json` for machine-readable output.
 

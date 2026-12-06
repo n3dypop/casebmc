@@ -17,6 +17,7 @@
 //! `casebmc-stack-monitor@<name>.service`, which stops first.
 
 pub mod cli;
+pub mod host;
 pub mod monitor;
 pub mod stack;
 
@@ -51,9 +52,10 @@ impl Dirs {
 
 /// Whether `s` can name a stack: the rule of service names (`services.rs`),
 /// so that its state shows in casebmc, and a valid systemd instance name.
-/// It may not start with `-`, so that it never reads as an option.
+/// It may not start with `-`, so that it never reads as an option, and
+/// `host-upgrade` is taken (`host.rs`).
 pub fn is_stack_name(s: &str) -> bool {
-    crate::services::is_service_name(s) && !s.starts_with('-')
+    crate::services::is_service_name(s) && !s.starts_with('-') && s != host::SERVICE
 }
 
 /// The stack's directory, if `name` is valid and has a `compose.yaml`.
@@ -205,14 +207,17 @@ mod tests {
         std::fs::create_dir_all(d.path().join("etc/casebmc.d")).unwrap();
         std::fs::write(&paths.config, "[server]\nstate_dir = \"/run/x\"\n").unwrap();
         std::fs::write(d.path().join("etc/casebmc.d/50-site.toml"), "[server]\nstacks_dir = \"/opt/stacks\"\n").unwrap();
-        let (s, skipped) = crate::config::load_server(&paths).unwrap();
-        assert_eq!((s.stacks_dir.as_str(), s.state_dir.as_str(), skipped.len()), ("/opt/stacks", "/run/x", 0));
+        std::fs::write(d.path().join("etc/casebmc.d/40-host.toml"), "[host.upgrade]\nenable = true\n").unwrap();
+        let l = crate::config::load_server(&paths).unwrap();
+        let s = &l.server;
+        assert_eq!((s.stacks_dir.as_str(), s.state_dir.as_str(), l.skipped.len()), ("/opt/stacks", "/run/x", 0));
+        assert!(l.host.upgrade.enable);
         // The main file unreadable (as for most users): the drop-in still counts.
         std::fs::set_permissions(&paths.config, std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::read(&paths.config).is_err() {
-            let (s, skipped) = crate::config::load_server(&paths).unwrap();
-            assert_eq!((s.stacks_dir.as_str(), s.state_dir.as_str()), ("/opt/stacks", "/run/casebmc-server"));
-            assert_eq!(skipped, [paths.config.display().to_string()]);
+            let l = crate::config::load_server(&paths).unwrap();
+            assert_eq!((l.server.stacks_dir.as_str(), l.server.state_dir.as_str()), ("/opt/stacks", "/run/casebmc-server"));
+            assert_eq!(l.skipped, [paths.config.display().to_string()]);
         }
         std::fs::write(d.path().join("etc/casebmc.d/60-bad.toml"), "[server]\nstacks_dir = \"srv\"\n").unwrap();
         assert!(crate::config::load_server(&paths).unwrap_err().contains("absolute"));
@@ -233,6 +238,6 @@ mod tests {
         assert!(stack_dir(&dirs, "empty").unwrap_err().contains("compose.yaml"));
         assert!(stack_dir(&dirs, "../dns").is_err());
         assert!(stack_dir(&dirs, "Bad").is_err());
-        assert!(!is_stack_name("-x") && is_stack_name("x-1"));
+        assert!(!is_stack_name("-x") && is_stack_name("x-1") && !is_stack_name("host-upgrade"));
     }
 }

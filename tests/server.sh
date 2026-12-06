@@ -61,4 +61,16 @@ wait_for stopped 30
 grep -q "^post-stop demo demo\$" "$OUT/hooks" || fail "post-stop did not run"
 ! systemctl is-enabled --quiet casebmc-stack@demo.service || fail "still enabled"
 
+# The daily apt upgrade: off by default, so no state; on, a state casebmc reads.
+H=/run/casebmc-server/host-upgrade.json
+casebmc-stack __host-refresh
+[ ! -e "$H" ] || fail "host-upgrade shown while off"
+printf '[host.upgrade]\nenable = true\n' >/etc/casebmc/casebmc.d/60-ci-upgrade.toml
+casebmc-stack __host-refresh
+grep -q '"label":"upgrade"' "$H" || fail "no host-upgrade state"
+casebmc-stack host status | grep -q "daily upgrade: on" || fail "host status"
+rm /etc/casebmc/casebmc.d/60-ci-upgrade.toml
+casebmc-stack __host-upgrade | grep -q "is off" || fail "the timer's run did not see the switch"
+[ ! -e "$H" ] || fail "host-upgrade left after switching off"
+
 echo "casebmc-stack: all good"

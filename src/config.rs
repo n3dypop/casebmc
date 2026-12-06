@@ -58,6 +58,7 @@ pub struct Config {
     pub alerts: AlertConfig,
     pub services: ServicesConfig,
     pub server: ServerConfig,
+    pub host: HostConfig,
     pub disks: DiskConfig,
     pub network: NetworkConfig,
     pub history: HistoryConfig,
@@ -89,6 +90,7 @@ impl Default for Config {
             alerts: AlertConfig::default(),
             services: ServicesConfig::default(),
             server: ServerConfig::default(),
+            host: HostConfig::default(),
             disks: DiskConfig::default(),
             network: NetworkConfig::default(),
             history: HistoryConfig::default(),
@@ -707,6 +709,29 @@ impl Default for ServerConfig {
     }
 }
 
+/// Upkeep of the host, done by casebmc-server; casebmcd does not use it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct HostConfig {
+    pub upgrade: UpgradeConfig,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct UpgradeConfig {
+    /// Upgrade the apt packages every day (casebmc-host-upgrade.timer).
+    pub enable: bool,
+}
+
+/// What casebmc-stack reads of the configuration.
+#[derive(Debug, Clone, Default)]
+pub struct ServerSettings {
+    pub server: ServerConfig,
+    pub host: HostConfig,
+    /// Files it could not read (and so did not use).
+    pub skipped: Vec<String>,
+}
+
 impl ServerConfig {
     pub fn validate(&self) -> Vec<String> {
         let mut e = Vec::new();
@@ -958,11 +983,11 @@ fn layer_files(paths: &Paths) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
-/// The `[server]` settings (for `casebmc-stack`), from every layer this
-/// process can read: the main file and the runtime state are readable by
-/// root and the casebmc group only, so other users see the drop-ins alone.
-/// Also returns the files skipped for that.
-pub fn load_server(paths: &Paths) -> Result<(ServerConfig, Vec<String>), String> {
+/// The `[server]` and `[host]` settings (for `casebmc-stack`), from every
+/// layer this process can read: the main file and the runtime state are
+/// readable by root and the casebmc group only, so other users see the
+/// drop-ins alone.
+pub fn load_server(paths: &Paths) -> Result<ServerSettings, String> {
     let mut files = layer_files(paths)?;
     files.push(paths.state.clone());
     let mut merged = Value::Table(Default::default());
@@ -979,9 +1004,13 @@ pub fn load_server(paths: &Paths) -> Result<(ServerConfig, Vec<String>), String>
         Some(v) => v.clone().try_into().map_err(|e: toml::de::Error| format!("server: {}", e))?,
         None => ServerConfig::default(),
     };
+    let host: HostConfig = match merged.get("host") {
+        Some(v) => v.clone().try_into().map_err(|e: toml::de::Error| format!("host: {}", e))?,
+        None => HostConfig::default(),
+    };
     let errors = server.validate();
     if errors.is_empty() {
-        Ok((server, skipped))
+        Ok(ServerSettings { server, host, skipped })
     } else {
         Err(errors.join("; "))
     }

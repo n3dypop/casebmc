@@ -62,6 +62,9 @@
 #[server]
 #stacks_dir = "/srv/stacks"          # <stacks_dir>/<name>/compose.yaml
 #state_dir = "/run/casebmc-server"   # the monitors' states
+# Daily apt upgrade by casebmc-server (casebmc-host-upgrade.timer).
+#[host.upgrade]
+#enable = false
 
 #[rgb]
 #enable = true

@@ -1,0 +1,10 @@
+[Unit]
+Description=Renew the state of the apt upgrades every 30 minutes (casebmc-server)
+Documentation=https://github.com/n3dypop/casebmc
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=30min
+
+[Install]
+WantedBy=timers.target
