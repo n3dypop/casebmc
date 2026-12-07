@@ -53,6 +53,12 @@ pub fn write_sysfs(path: impl AsRef<Path>, value: &str) -> io::Result<()> {
 /// content, even across a power cut: temporary file in the same directory,
 /// fsync, rename, fsync of the directory.
 pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
+    atomic_write_owned(path, data, mode, None)
+}
+
+/// [`atomic_write`], with the file's group set before it takes the
+/// place of the old one (owner: the caller, usually root).
+pub fn atomic_write_owned(path: &Path, data: &[u8], mode: u32, gid: Option<libc::gid_t>) -> io::Result<()> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let name = path.file_name().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
     // A new file with an unpredictable name that is never a link: the
@@ -68,6 +74,14 @@ pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
         }
     };
     let result = (|| {
+        if let Some(g) = gid {
+            use std::os::fd::AsRawFd;
+            // SAFETY: f is an open file; -1 keeps the owner. The mode is set
+            // again because the umask applied to it (the group must read).
+            if unsafe { libc::fchown(f.as_raw_fd(), u32::MAX, g) } != 0 || unsafe { libc::fchmod(f.as_raw_fd(), mode) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);

@@ -73,14 +73,14 @@ pub fn logind_power_key(root: &Path) -> Option<String> {
     value
 }
 
-fn secret_file(name: &str, path: &str) -> Check {
+fn secret_file(name: &str, secret: &str, path: &str) -> Check {
     use std::os::unix::fs::PermissionsExt;
     match std::fs::metadata(path) {
         Ok(m) if m.permissions().mode() & 0o007 != 0 => {
             c(name, Level::Fail, format!("{} is readable by others", path), Some(&format!("sudo chmod 0640 {}", path)))
         }
         Ok(_) => c(name, Level::Ok, format!("{} ({})", path, dev_info(path).unwrap_or_default()), None),
-        Err(e) => c(name, Level::Fail, format!("{}: {}", path, e), Some(&format!("create {} (mode 0640, group casebmc)", path))),
+        Err(e) => c(name, Level::Fail, format!("{}: {}", path, e), Some(&format!("sudo casebmc secret {}", secret))),
     }
 }
 
@@ -250,7 +250,7 @@ pub fn run(paths: &Paths, socket: Option<&str>) -> Vec<Check> {
 
     // Secrets and exposure.
     if cfg.http.enable {
-        out.push(secret_file("api token", &cfg.http.token_file));
+        out.push(secret_file("api token", "http", &cfg.http.token_file));
         if !(cfg.http.listen.starts_with("127.") || cfg.http.listen.starts_with("[::1]")) {
             out.push(c(
                 "http",
@@ -261,10 +261,10 @@ pub fn run(paths: &Paths, socket: Option<&str>) -> Vec<Check> {
         }
     }
     if cfg.notify.email.enable && !cfg.notify.email.username.is_empty() {
-        out.push(secret_file("smtp password", &cfg.notify.email.password_file));
+        out.push(secret_file("smtp password", "smtp", &cfg.notify.email.password_file));
     }
     if cfg.mqtt.enable && !cfg.mqtt.username.is_empty() {
-        out.push(secret_file("mqtt password", &cfg.mqtt.password_file));
+        out.push(secret_file("mqtt password", "mqtt", &cfg.mqtt.password_file));
     }
     out
 }

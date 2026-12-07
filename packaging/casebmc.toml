@@ -98,7 +98,7 @@
 #port = 465
 #security = "ssl"            # ssl, starttls, none
 #username = "pi@example.org"
-# Password in a separate file: mode 0640, owner root, group casebmc.
+# Password in a separate file (0640 root:casebmc): `sudo casebmc secret smtp`.
 #password_file = "/etc/casebmc/smtp-password"
 #to = ["admin@example.org"]
 #[notify.webhook]
@@ -106,7 +106,8 @@
 #url = "https://example.org/hook"
 
 #[http]
-# Off by default. Token in /etc/casebmc/api-token (0640 root:casebmc), at least 16 characters.
+# Off by default. Token in /etc/casebmc/api-token (0640 root:casebmc), at least 16
+# characters: `sudo casebmc secret http`.
 #enable = false
 #listen = "127.0.0.1:8371"
 #public_metrics = false

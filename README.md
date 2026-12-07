@@ -181,12 +181,16 @@ settings, and only after that are images not in `site/oled/` removed.
 
 Secrets (SMTP and MQTT passwords, the API token, the InfluxDB token) live in
 their own files, mode 0640, owner root, group casebmc, or come from systemd
-credentials (`LoadCredential=`). Members of the casebmc group can read such
+credentials (`LoadCredential=`). `sudo casebmc secret smtp` (or `http`, `mqtt`,
+`influxdb`) asks for one without showing it and writes the file the
+configuration names; `casebmc secret` lists them (as root or a member of the
+casebmc group), `--remove` deletes one. casebmcd reads the files each time it
+uses them, so no restart is needed. Members of the casebmc group can read such
 files; to keep a secret from them, make the file `0600 root:root` and pass it
 with `LoadCredential=` in a drop-in for `casebmcd.service`. The socket,
 secret files, the places secrets are sent to and the paths the daemon reads
 (`services.dirs`, `hardware.spi_device`) can only be changed in the config
-files, not with `casebmc config set` or the HTTP API.
+files, not with `casebmc config set`, the HTTP API or the runtime state.
 
 ### Events and actions
 

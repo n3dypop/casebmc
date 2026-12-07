@@ -110,6 +110,15 @@ enum Cmd {
         #[command(subcommand)]
         c: P5Cmd,
     },
+    /// Secrets (API token, SMTP, MQTT and InfluxDB): list them, or set one
+    /// without showing it (asked on the terminal, or read from standard input).
+    Secret {
+        /// http, smtp, mqtt or influxdb; none: list them.
+        name: Option<String>,
+        /// Remove its file instead.
+        #[arg(long, requires = "name")]
+        remove: bool,
+    },
     /// Full-screen status page on an attached display (Pro Max screen).
     Kiosk {
         #[command(subcommand)]
@@ -348,6 +357,9 @@ fn run(cli: Cli) -> Result<(), String> {
         Cmd::Bootcfg(b) => commands::bootcfg(&ctx, b),
         Cmd::Pironman5 { c: P5Cmd::Migrate { from, write, force } } => commands::migrate(&from, write, force),
         Cmd::Pironman5 { c: P5Cmd::Purge(a) } => commands::purge(a),
+        Cmd::Secret { name: None, .. } => crate::secret::list(&ctx.paths),
+        Cmd::Secret { name: Some(n), remove: false } => crate::secret::set(&ctx.paths, &n),
+        Cmd::Secret { name: Some(n), remove: true } => crate::secret::remove(&ctx.paths, &n),
         Cmd::Kiosk { c } => commands::kiosk(&ctx, c),
     }
 }

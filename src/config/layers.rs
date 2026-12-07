@@ -133,9 +133,15 @@ impl Layers {
 
     /// Reads only the runtime state (`state.toml`).
     pub fn load_state(path: &Path) -> Result<Value, String> {
-        let state = load_toml(path)?;
+        let mut state = load_toml(path)?;
         if !state.is_table() {
             return Err(format!("{}: not a table", path.display()));
+        }
+        // The daemon writes this file: what only the config files may set
+        // (secret files, where secrets go) is not taken from it.
+        let dropped = drop_file_only(&mut state, "");
+        if !dropped.is_empty() {
+            log::warn!("{}: ignored (only the config files set these): {}", path.display(), dropped.join(", "));
         }
         Ok(state)
     }
@@ -224,6 +230,26 @@ fn load_toml(path: &Path) -> Result<Value, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Table(Default::default())),
         Err(e) => Err(format!("{}: {}", path.display(), e)),
     }
+}
+
+/// Removes the values only the config files may set; returns their keys.
+fn drop_file_only(v: &mut Value, prefix: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Value::Table(t) = v {
+        t.retain(|k, v| {
+            let key = if prefix.is_empty() { k.to_string() } else { format!("{}.{}", prefix, k) };
+            if v.is_table() {
+                out.extend(drop_file_only(v, &key));
+                true
+            } else if file_only_key(&key) {
+                out.push(key);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    out
 }
 
 /// Deep merge: tables merge key by key, everything else replaces.

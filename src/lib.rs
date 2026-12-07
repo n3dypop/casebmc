@@ -32,6 +32,7 @@ pub mod outbound;
 pub mod pironman5;
 pub mod power;
 pub mod rgb;
+pub mod secret;
 pub mod sensors;
 pub mod services;
 pub mod sync;

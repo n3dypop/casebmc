@@ -908,7 +908,7 @@ mod tests {
         w(etc.join("casebmc.d/50-site.toml"), "[services]\ndirs = [\"/run/b\"]\n[oled]\npages = [\"mix\", \"services\"]\n");
         w(etc.join("casebmc.d/.50-site.toml.swp"), "[");
         let paths = Paths { config: etc.join("casebmc.toml"), state: d.path().join("state.toml"), vendor };
-        w(paths.state.clone(), "[rgb]\nbrightness = 10\n");
+        w(paths.state.clone(), "[rgb]\nbrightness = 10\n[http]\ntoken_file = \"/etc/shadow\"\n[api]\nsocket = \"/tmp/x\"\n");
         let l = Layers::load(&paths).unwrap();
         let names: Vec<String> = l.sources.iter().map(|s| Path::new(&s.name).file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["20-server.toml", "casebmc.toml", "30-hidden.toml", "50-site.toml"]);
@@ -917,6 +917,8 @@ mod tests {
         assert_eq!(c.services.dirs, ["/run/b"], "a later list replaces an earlier one");
         assert_eq!(c.services.stale_after, 100, "the main file is above package drop-ins");
         assert_eq!(c.rgb.brightness, 10, "the runtime state wins");
+        assert_eq!(c.http.token_file, "/etc/casebmc/api-token", "the state sets no secret file");
+        assert_eq!(c.api.socket, DEFAULT_SOCKET_PATH, "nor anything else only the files set");
         assert_ne!(c.rgb.color, "#ff0000", "the empty site file hides the package drop-in");
         assert_eq!(c.oled.pages, ["mix", "services"]);
         let o = l.origins("services.stale_after", "base", model.defaults, "STATE");

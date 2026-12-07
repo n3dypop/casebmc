@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.0 (2026-12-07)
+
+### Added
+
+- `casebmc secret` lists the secrets (API token, SMTP, MQTT and InfluxDB)
+  and where they are kept; `sudo casebmc secret NAME` asks for one without
+  showing it (or reads it from standard input) and writes the file the
+  configuration names, 0640 root:casebmc; `--remove` deletes it.
+
+### Fixed
+
+- The runtime state file (`/var/lib/casebmc/state.toml`) can no longer set
+  what only the config files may set (secret files, where secrets go, the
+  socket and the paths the daemon reads); such keys there are ignored with a
+  warning.
+- serde_json 1.0.157 (RUSTSEC-2026-0649; casebmc does not use the affected
+  `RawValue` path). CI checks advisories and licences with cargo-deny.
+
 ## 0.8.0 (2026-12-07)
 
 ### Changed

@@ -312,26 +312,15 @@ pub(super) fn migrate(from: &Path, write: Option<PathBuf>, force: bool) -> Resul
         let dst = Path::new("/etc/casebmc/smtp-password");
         // SAFETY: geteuid has no preconditions.
         if unsafe { libc::geteuid() } == 0 && (force || !dst.exists()) {
-            crate::util::atomic_write(dst, format!("{}\n", pw).as_bytes(), 0o640).map_err(|e| format!("{}: {}", dst.display(), e))?;
-            chgrp(dst, "casebmc");
-            eprintln!("SMTP password written to {} (0640, group casebmc)", dst.display());
+            let gid = crate::secret::group_id("casebmc");
+            crate::util::atomic_write_owned(dst, format!("{}\n", pw).as_bytes(), if gid.is_some() { 0o640 } else { 0o600 }, gid)
+                .map_err(|e| format!("{}: {}", dst.display(), e))?;
+            eprintln!("SMTP password written to {} ({})", dst.display(), if gid.is_some() { "0640, group casebmc" } else { "0600" });
         } else {
-            eprintln!("the old config holds an SMTP password: store it in {} (0640, group casebmc), not in the TOML", dst.display());
+            eprintln!("the old config holds an SMTP password: store it with `sudo casebmc secret smtp`, not in the TOML");
         }
     }
     Ok(())
-}
-
-fn chgrp(path: &Path, group: &str) {
-    use std::os::unix::ffi::OsStrExt;
-    let (Ok(g), Ok(p)) = (std::ffi::CString::new(group), std::ffi::CString::new(path.as_os_str().as_bytes())) else { return };
-    // SAFETY: valid C strings; getgrnam returns null or static storage.
-    unsafe {
-        let gr = libc::getgrnam(g.as_ptr());
-        if !gr.is_null() {
-            libc::chown(p.as_ptr(), 0, (*gr).gr_gid);
-        }
-    }
 }
 
 pub(super) fn purge(a: PurgeArgs) -> Result<(), String> {

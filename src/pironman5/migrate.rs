@@ -175,7 +175,7 @@ pub fn render(m: &Migration, source: &str) -> String {
     let mut s = format!("# Imported from {} by `casebmc pironman5 migrate`.\n", source);
     s.push_str("# The common settings with their defaults and a description: /usr/share/casebmc/examples/casebmc.toml\n");
     if m.smtp_password.is_some() {
-        s.push_str("# The SMTP password is not stored here: put it in /etc/casebmc/smtp-password (mode 0640, group casebmc).\n");
+        s.push_str("# The SMTP password is not stored here: set it with `sudo casebmc secret smtp`.\n");
     }
     s.push_str(&toml::to_string_pretty(&m.settings).unwrap_or_default());
     s
@@ -203,7 +203,7 @@ mod tests {
             r##"{"system": {
                 "temperature_unit": "F", "debug_level": "WARNING", "rgb_color": "0a1aff", "rgb_brightness": 150,
                 "gpio_fan_mode": 3, "gpio_fan_led": "follow", "oled_pages": ["mix", "oled_page_disk", "bogus"],
-                "oled_rotation": 90, "shutdown_percentage": 20, "smtp_password": "secret", "smtp_security": "tls",
+                "oled_rotation": 90, "shutdown_percentage": 20, "smtp_password": "hunter2", "smtp_security": "tls",
                 "send_email_to": "a@example.org", "smtp_server": "smtp.example.org", "pipower5_buzz_sequence": {"low_battery": "440,50"},
                 "enable_history": true, "mystery": 1
             }}"##,
@@ -211,8 +211,8 @@ mod tests {
         .unwrap();
         let m = convert(&j, Some("max"));
         let text = render(&m, "test");
-        assert!(!text.contains("secret"));
-        assert_eq!(m.smtp_password.as_deref(), Some("secret"));
+        assert!(!text.contains("hunter2"));
+        assert_eq!(m.smtp_password.as_deref(), Some("hunter2"));
         assert_eq!(m.unknown, vec!["mystery"]);
         let parsed: toml::Table = toml::from_str(&text).unwrap();
         assert_eq!(parsed["model"].as_str(), Some("max"));
